@@ -10,6 +10,10 @@ use twins::report::{group_thousands, human_duration, human_size};
 struct Cli {
     /// Folder to scan
     dir: PathBuf,
+
+    /// Hashing threads [default: all logical cores]
+    #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..))]
+    threads: Option<u16>,
 }
 
 fn print_groups(groups: &[Group], root: &Path) {
@@ -54,7 +58,18 @@ fn main() -> ExitCode {
         return ExitCode::from(2);
     }
 
-    let out = find_duplicates(&cli.dir);
+    let mut pool = rayon::ThreadPoolBuilder::new();
+    if let Some(n) = cli.threads {
+        pool = pool.num_threads(n as usize);
+    }
+    let pool = match pool.build() {
+        Ok(p) => p,
+        Err(e) => {
+            eprintln!("twins: could not start hashing threads: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let out = pool.install(|| find_duplicates(&cli.dir));
     let scanned = out.stages[0].files;
     println!(
         "{} files, {} in {}",
@@ -72,6 +87,7 @@ fn main() -> ExitCode {
     print_groups(&out.duplicates, &cli.dir);
 
     println!();
+    println!("Hashed on {} thread{}", out.threads, if out.threads == 1 { "" } else { "s" });
     print_funnel(&out.stages);
     let full_read = out.stages[3].bytes_read;
     println!();

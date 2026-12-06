@@ -3,6 +3,7 @@
 
 use crate::hash::{EDGE, full_hash, partial_hash};
 use crate::scan::{FileEntry, scan};
+use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::io;
@@ -52,28 +53,49 @@ pub struct Refined {
 /// Splits each group by `key` and drops sub-groups of one. `key` returns the
 /// key and how many bytes it read to compute it. Files whose key can't be
 /// computed (e.g. unreadable) are dropped and counted.
-/// Group order is kept; sub-groups of the same size are ordered by first path.
+///
+/// Keys are computed in parallel on the current rayon pool, across all groups
+/// at once (most groups hold only two files). The result doesn't depend on
+/// the thread count: group order is kept, files keep their order, and
+/// sub-groups of the same size are ordered by first path.
 pub fn refine<K, F>(groups: Vec<Group>, key: F) -> Refined
 where
-    K: Eq + Hash,
-    F: Fn(&FileEntry) -> io::Result<(K, u64)>,
+    K: Eq + Hash + Send,
+    F: Fn(&FileEntry) -> io::Result<(K, u64)> + Sync,
 {
+    let sizes: Vec<u64> = groups.iter().map(|g| g.size).collect();
+    let jobs: Vec<(usize, FileEntry)> = groups
+        .into_iter()
+        .enumerate()
+        .flat_map(|(gi, g)| g.files.into_iter().map(move |f| (gi, f)))
+        .collect();
+    // One file per task: files arrive largest first, so letting rayon batch
+    // neighbours would put the biggest files on the same thread, one after another.
+    let keyed: Vec<(usize, FileEntry, io::Result<(K, u64)>)> = jobs
+        .into_par_iter()
+        .with_max_len(1)
+        .map(|(gi, f)| {
+            let k = key(&f);
+            (gi, f, k)
+        })
+        .collect();
+
     let mut out = Refined::default();
-    for group in groups {
-        let mut by_key: HashMap<K, Vec<FileEntry>> = HashMap::new();
-        for f in group.files {
-            match key(&f) {
-                Ok((k, read)) => {
-                    out.bytes_read += read;
-                    by_key.entry(k).or_default().push(f);
-                }
-                Err(_) => out.unreadable += 1,
+    let mut by_group: Vec<HashMap<K, Vec<FileEntry>>> = sizes.iter().map(|_| HashMap::new()).collect();
+    for (gi, f, k) in keyed {
+        match k {
+            Ok((k, read)) => {
+                out.bytes_read += read;
+                by_group[gi].entry(k).or_default().push(f);
             }
+            Err(_) => out.unreadable += 1,
         }
+    }
+    for (by_key, size) in by_group.into_iter().zip(sizes) {
         let mut subs: Vec<Group> = by_key
             .into_values()
             .filter(|files| files.len() > 1)
-            .map(|files| Group { size: group.size, files })
+            .map(|files| Group { size, files })
             .collect();
         subs.sort_by(|a, b| a.files[0].path.cmp(&b.files[0].path));
         out.groups.extend(subs);
@@ -86,21 +108,17 @@ pub fn split_by_partial_hash(groups: Vec<Group>) -> Refined {
     refine(groups, |f| partial_hash(&f.path, f.size).map(|h| (h.digest, h.bytes_read)))
 }
 
-/// Stage 3: split by a hash of the whole file. Groups of files no bigger than
-/// 8 KiB pass straight through: the partial hash already read them whole.
+/// Stage 3: split by a hash of the whole file. Files no bigger than 8 KiB are
+/// not read again: the partial hash already read them whole, so they all get
+/// the same placeholder key and their group stays together.
 pub fn split_by_full_hash(groups: Vec<Group>) -> Refined {
-    let mut out = Refined::default();
-    for g in groups {
-        if g.size <= 2 * EDGE {
-            out.groups.push(g);
+    refine(groups, |f| {
+        if f.size <= 2 * EDGE {
+            Ok(([0u8; 32], 0))
         } else {
-            let r = refine(vec![g], |f| full_hash(&f.path, f.size).map(|h| (h.digest, h.bytes_read)));
-            out.groups.extend(r.groups);
-            out.bytes_read += r.bytes_read;
-            out.unreadable += r.unreadable;
+            full_hash(&f.path, f.size).map(|h| (h.digest, h.bytes_read))
         }
-    }
-    out
+    })
 }
 
 /// What one stage of the funnel left and what it cost.
@@ -118,6 +136,8 @@ pub struct StageStats {
 /// The full result of a run: the funnel and the duplicates it found.
 #[derive(Debug)]
 pub struct Outcome {
+    /// Threads in the rayon pool the hashing ran on.
+    pub threads: usize,
     pub scanned_bytes: u64,
     pub scan_errors: u64,
     pub unreadable: u64,
@@ -129,6 +149,7 @@ pub struct Outcome {
 }
 
 /// Runs the whole pipeline on `root`: scan, size, partial hash, full hash.
+/// Hashing runs on the current rayon pool; use `ThreadPool::install` to choose one.
 pub fn find_duplicates(root: &Path) -> Outcome {
     let t = Instant::now();
     let scan = scan(root);
@@ -159,6 +180,7 @@ pub fn find_duplicates(root: &Path) -> Outcome {
     let full_stage = stage("Same full hash", &full.groups, full.bytes_read, t);
 
     Outcome {
+        threads: rayon::current_num_threads(),
         scanned_bytes,
         scan_errors: scan.errors,
         unreadable: partial.unreadable + full.unreadable,
@@ -339,5 +361,33 @@ mod tests {
         assert_eq!(o.full_read_without_partial, 3 * 20_000);
         assert_eq!(o.scanned_bytes, 3 * 20_000 + 200 + 50);
         assert_eq!(total_wasted(&o.duplicates), 20_000 + 100);
+    }
+
+    #[test]
+    fn same_result_on_one_thread_and_many() {
+        let dir = tempfile::tempdir().unwrap();
+        // 40 groups of mixed sizes: copies, same-edge fakes and small files.
+        for i in 0..40u32 {
+            let len = 1_000 + (i as usize) * 3_000;
+            let data: Vec<u8> = (0..len).map(|j| ((j as u32 * 7 + i) % 253) as u8).collect();
+            let mut fake = data.clone();
+            fake[len / 2] ^= 0xFF;
+            std::fs::create_dir_all(dir.path().join(format!("d{}", i % 5))).unwrap();
+            std::fs::write(dir.path().join(format!("a{i}")), &data).unwrap();
+            std::fs::write(dir.path().join(format!("d{}/b{i}", i % 5)), &data).unwrap();
+            std::fs::write(dir.path().join(format!("c{i}")), &fake).unwrap();
+        }
+        let run = |threads| {
+            let pool = rayon::ThreadPoolBuilder::new().num_threads(threads).build().unwrap();
+            pool.install(|| find_duplicates(dir.path()))
+        };
+        let one = run(1);
+        let many = run(8);
+        assert_eq!(one.threads, 1);
+        assert_eq!(many.threads, 8);
+        assert!(!one.duplicates.is_empty());
+        assert_eq!(one.duplicates, many.duplicates);
+        let counts = |o: &Outcome| o.stages.iter().map(|s| (s.files, s.groups, s.bytes_read)).collect::<Vec<_>>();
+        assert_eq!(counts(&one), counts(&many));
     }
 }
