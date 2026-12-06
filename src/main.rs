@@ -2,6 +2,7 @@ use clap::{Parser, ValueEnum};
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
+use twins::json::render_json;
 use twins::pipeline::find_duplicates;
 use twins::report::{plural, render_report};
 
@@ -20,6 +21,14 @@ struct Cli {
     /// and respects NO_COLOR; `always` keeps colour codes even in a file.
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
     color: ColorWhen,
+
+    /// Show only the N groups that waste the most space
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
+    top: Option<u32>,
+
+    /// Write the report as JSON to stdout, and nothing else
+    #[arg(long)]
+    json: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -66,9 +75,16 @@ fn main() -> ExitCode {
         eprintln!("twins: skipped {} that could not be read", plural(out.unreadable, "file", "files"));
     }
 
-    let mut stdout = anstream::AutoStream::new(std::io::stdout().lock(), cli.color.into());
+    let top = cli.top.map(|n| n as usize);
     // A closed pipe (e.g. `twins dir | head`) is not an error worth reporting.
-    let _ = stdout.write_all(render_report(&out, &cli.dir).as_bytes());
-    let _ = stdout.flush();
+    if cli.json {
+        let mut stdout = std::io::stdout().lock();
+        let _ = stdout.write_all(render_json(&out, &cli.dir, top).as_bytes());
+        let _ = stdout.flush();
+    } else {
+        let mut stdout = anstream::AutoStream::new(std::io::stdout().lock(), cli.color.into());
+        let _ = stdout.write_all(render_report(&out, &cli.dir, top).as_bytes());
+        let _ = stdout.flush();
+    }
     ExitCode::SUCCESS
 }

@@ -219,8 +219,9 @@ fn styled_path(path: &Path, root: &Path) -> String {
 }
 
 /// One row per duplicate group, in the order given (biggest waste first).
-pub fn duplicates_table(groups: &[Group], root: &Path) -> String {
-    let total = total_wasted(groups);
+/// `total` is all wasted space, which may cover more groups than are shown;
+/// shares and colours are measured against it.
+pub fn duplicates_table(groups: &[Group], total: u64, root: &Path) -> String {
     let mut t = Table::new(
         &[
             ("#", Align::Right),
@@ -272,7 +273,8 @@ pub fn funnel_table(stages: &[StageStats]) -> String {
 }
 
 /// The whole report: scan summary, duplicates, total waste, funnel.
-pub fn render_report(out: &Outcome, root: &Path) -> String {
+/// With `top`, only the first `top` groups get a row; the rest are summed up.
+pub fn render_report(out: &Outcome, root: &Path, top: Option<usize>) -> String {
     let scanned = out.stages.first().map_or(0, |s| s.files) as u64;
     let mut s = format!(
         "{} {} ({}) in {}\n\n",
@@ -287,7 +289,21 @@ pub fn render_report(out: &Outcome, root: &Path) -> String {
         s += &format!("{}\n", paint(GOOD, "No duplicates found."));
     } else {
         let extra: u64 = out.duplicates.iter().map(|g| g.files.len() as u64 - 1).sum();
-        s += &duplicates_table(&out.duplicates, root);
+        let shown = top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
+        s += &duplicates_table(&out.duplicates[..shown], wasted, root);
+        let rest = &out.duplicates[shown..];
+        if !rest.is_empty() {
+            s += &paint(
+                DIM,
+                format!(
+                    "… and {} more {}, wasting {}
+",
+                    group_thousands(rest.len() as u64),
+                    if rest.len() == 1 { "group" } else { "groups" },
+                    human_size(total_wasted(rest))
+                ),
+            );
+        }
         s += &format!(
             "\n{} {} in {} ({})\n",
             paint(BOLD, "Wasted space:"),
@@ -389,7 +405,7 @@ mod tests {
             group(150, &["root/a/big.bin", "root/backup/a/big.bin", "root/x.bin"]),
             group(5, &["root/ünïcode/naïve.txt", "root/n.txt"]),
         ];
-        let text = plain(&duplicates_table(&groups, Path::new("root")));
+        let text = plain(&duplicates_table(&groups, total_wasted(&groups), Path::new("root")));
         let widths: Vec<usize> = text.lines().map(|l| l.width()).collect();
         assert!(widths.iter().all(|w| *w == widths[0]), "ragged table:\n{text}");
         // a row per group, numbered, with every path shown relative to the root
@@ -405,7 +421,7 @@ mod tests {
     #[test]
     fn big_wins_are_coloured() {
         let groups = vec![group(1000, &["a", "b"]), group(1, &["c", "d"])];
-        let text = duplicates_table(&groups, Path::new(""));
+        let text = duplicates_table(&groups, total_wasted(&groups), Path::new(""));
         assert!(text.contains(&paint(BIG, "1000 B")));
         assert!(plain(&text).contains("1 B"));
         assert!(!text.contains(&paint(BIG, "1 B")));
@@ -429,7 +445,7 @@ mod tests {
             duplicates: vec![group(100, &["a", "b"])],
             full_read_without_partial: 0,
         };
-        let text = plain(&render_report(&out, Path::new("")));
+        let text = plain(&render_report(&out, Path::new(""), None));
         assert!(text.contains("in 1 duplicate group (1 extra copy)"), "{text}");
         assert!(text.contains("Hashed on 1 thread\n"), "{text}");
         assert!(!text.contains("partial hash saved"), "nothing was big enough to read in full");
@@ -447,8 +463,36 @@ mod tests {
             duplicates: vec![],
             full_read_without_partial: 0,
         };
-        let text = plain(&render_report(&out, Path::new("")));
+        let text = plain(&render_report(&out, Path::new(""), None));
         assert!(text.contains("No duplicates found."));
         assert!(!text.contains("Wasted space"));
+    }
+
+    #[test]
+    fn top_shows_the_biggest_and_sums_the_rest() {
+        let out = Outcome {
+            threads: 2,
+            scanned_bytes: 0,
+            scan_errors: 0,
+            unreadable: 0,
+            stages: vec![],
+            duplicates: vec![
+                group(600, &["big1", "big2"]),
+                group(300, &["mid1", "mid2"]),
+                group(100, &["small1", "small2"]),
+            ],
+            full_read_without_partial: 0,
+        };
+        let text = plain(&render_report(&out, Path::new(""), Some(1)));
+        assert!(text.contains("big1"));
+        assert!(!text.contains("mid1") && !text.contains("small1"));
+        assert!(text.contains("60.0%"), "share is of all waste, not just the rows shown");
+        assert!(text.contains("… and 2 more groups, wasting 400 B"), "{text}");
+        assert!(text.contains("Wasted space: 1000 B in 3 duplicate groups"));
+
+        let one_more = plain(&render_report(&out, Path::new(""), Some(2)));
+        assert!(one_more.contains("… and 1 more group, wasting 100 B"));
+        let all = plain(&render_report(&out, Path::new(""), Some(10)));
+        assert!(!all.contains("more group"));
     }
 }
