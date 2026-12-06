@@ -1,9 +1,9 @@
 //! The `--json` report: the same facts as the table, for other tools.
 //! Sizes are in bytes, times in milliseconds, paths as found by the scan.
 
-use crate::link::{LinkPlan, plan_links, total_frees};
+use crate::link::{Applied, LinkPlan, plan_links, total_frees};
 use crate::pipeline::{Group, Outcome, total_wasted};
-use crate::report::View;
+use crate::report::{LinkView, View};
 use serde::Serialize;
 use std::path::Path;
 
@@ -21,18 +21,42 @@ struct Report {
     stages: Vec<Stage>,
     full_read_without_partial_bytes: u64,
     skipped: Skipped,
+    /// Names that are already hard links to another file (not waste).
+    already_linked: AlreadyLinked,
     /// Only with `--link`.
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<LinkSummary>,
 }
 
 #[derive(Serialize)]
+struct AlreadyLinked {
+    names: usize,
+    bytes: u64,
+}
+
+#[derive(Serialize)]
 struct LinkSummary {
-    /// "preview": nothing on disk was changed.
+    /// "preview" (nothing on disk was changed) or "applied" (`--yes`).
     mode: &'static str,
     applied: bool,
+    /// What the plan frees if every copy is replaced.
     frees_bytes: u64,
+    /// Names the plan replaces with links.
     replaced_files: usize,
+    /// Only when applied: what was actually freed and replaced.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freed_bytes: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    linked_files: Option<usize>,
+    /// Only when applied: names that could not be replaced (left unchanged).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    failures: Option<Vec<JsonFailure>>,
+}
+
+#[derive(Serialize)]
+struct JsonFailure {
+    path: String,
+    reason: String,
 }
 
 #[derive(Serialize)]
@@ -40,6 +64,8 @@ struct JsonLink {
     keep: String,
     replace: Vec<String>,
     frees_bytes: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    freed_bytes: Option<u64>,
 }
 
 #[derive(Serialize)]
@@ -62,6 +88,9 @@ struct JsonGroup {
     copies: usize,
     wasted_bytes: u64,
     files: Vec<String>,
+    /// Other names some of these files already have (existing hard links).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    also_linked: Vec<String>,
     /// Only with `--link`: which file is kept and which become links to it.
     #[serde(skip_serializing_if = "Option::is_none")]
     link: Option<JsonLink>,
@@ -93,26 +122,35 @@ fn path_text(p: &Path) -> String {
     p.to_string_lossy().into_owned()
 }
 
-fn json_group(g: &Group, plan: Option<&LinkPlan>) -> JsonGroup {
+fn json_group(g: &Group, plan: Option<&LinkPlan>, applied: Option<&Applied>) -> JsonGroup {
     JsonGroup {
         size_bytes: g.size,
         copies: g.files.len(),
         wasted_bytes: g.wasted(),
         files: g.files.iter().map(|f| path_text(&f.path)).collect(),
+        also_linked: g.files.iter().flat_map(|f| &f.also).map(|p| path_text(p)).collect(),
         link: plan.map(|p| JsonLink {
-            keep: path_text(&p.keep),
-            replace: p.replace.iter().map(|r| path_text(r)).collect(),
+            keep: path_text(&p.keep.path),
+            replace: p.replaced_names().map(|r| path_text(r)).collect(),
             frees_bytes: p.frees(),
+            freed_bytes: applied.map(|a| a.freed),
         }),
     }
 }
 
 /// Renders the outcome as pretty-printed JSON (no colour, no other text).
 pub fn render_json(out: &Outcome, root: &Path, view: View) -> String {
-    let plans = view.link_preview.then(|| plan_links(&out.duplicates));
+    let plans = match view.link {
+        LinkView::Off => None,
+        LinkView::Preview | LinkView::Applied(_) => Some(plan_links(&out.duplicates)),
+    };
+    let report = match view.link {
+        LinkView::Applied(r) => Some(r),
+        _ => None,
+    };
     let shown = view.top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
     let rest = &out.duplicates[shown..];
-    let report = Report {
+    let json = Report {
         twins_version: env!("CARGO_PKG_VERSION"),
         root: root.to_string_lossy().into_owned(),
         threads: out.threads,
@@ -129,7 +167,7 @@ pub fn render_json(out: &Outcome, root: &Path, view: View) -> String {
         groups: out.duplicates[..shown]
             .iter()
             .enumerate()
-            .map(|(i, g)| json_group(g, plans.as_ref().map(|p| &p[i])))
+            .map(|(i, g)| json_group(g, plans.as_ref().map(|p| &p[i]), report.map(|r| &r.per_plan[i])))
             .collect(),
         omitted: Omitted {
             groups: rest.len(),
@@ -151,14 +189,23 @@ pub fn render_json(out: &Outcome, root: &Path, view: View) -> String {
             folder_entries: out.scan_errors,
             unreadable_files: out.unreadable,
         },
+        already_linked: AlreadyLinked {
+            names: out.already_linked.names,
+            bytes: out.already_linked.bytes,
+        },
         link: plans.as_ref().map(|p| LinkSummary {
-            mode: "preview",
-            applied: false,
+            mode: if report.is_some() { "applied" } else { "preview" },
+            applied: report.is_some(),
             frees_bytes: total_frees(p),
-            replaced_files: p.iter().map(|lp| lp.replace.len()).sum(),
+            replaced_files: p.iter().map(|lp| lp.replaced_names().count()).sum(),
+            freed_bytes: report.map(|r| r.freed()),
+            linked_files: report.map(|r| r.linked_names()),
+            failures: report.map(|r| {
+                r.failures().map(|f| JsonFailure { path: path_text(&f.path), reason: f.reason.clone() }).collect()
+            }),
         }),
     };
-    let json = serde_json::to_string_pretty(&report).expect("the report is always serialisable");
+    let json = serde_json::to_string_pretty(&json).expect("the report is always serialisable");
     ascii_only(&json) + "\n"
 }
 
@@ -187,13 +234,12 @@ mod tests {
     use crate::pipeline::StageStats;
     use crate::scan::FileEntry;
     use serde_json::Value;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     fn group(size: u64, paths: &[&str]) -> Group {
         Group {
             size,
-            files: paths.iter().map(|p| FileEntry { path: PathBuf::from(p), size }).collect(),
+            files: paths.iter().map(|p| FileEntry::new(p, size)).collect(),
         }
     }
 
@@ -213,6 +259,7 @@ mod tests {
                 group(100, &["dir/e", "dir/f"]),
             ],
             full_read_without_partial: 9_000,
+            already_linked: Default::default(),
         }
     }
 
@@ -271,7 +318,7 @@ mod tests {
         assert!(plain.get("link").is_none());
         assert!(plain["groups"][0].get("link").is_none());
 
-        let view = View { link_preview: true, top: Some(2) };
+        let view = View { link: LinkView::Preview, top: Some(2) };
         let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), view)).unwrap();
         assert_eq!(v["link"]["mode"], "preview");
         assert_eq!(v["link"]["applied"], false);
@@ -281,5 +328,31 @@ mod tests {
         assert_eq!(v["groups"][0]["link"]["replace"][1], "dir/café");
         assert_eq!(v["groups"][0]["link"]["frees_bytes"], 1200);
         assert_eq!(v["groups"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn applied_link_report() {
+        use crate::link::{ApplyReport, Failure};
+        let report = ApplyReport {
+            per_plan: vec![
+                Applied { freed: 1200, linked_names: 2, failures: vec![] },
+                Applied {
+                    freed: 0,
+                    linked_names: 0,
+                    failures: vec![Failure { path: "dir/d".into(), reason: "was modified since the scan".into() }],
+                },
+                Applied { freed: 100, linked_names: 1, failures: vec![] },
+            ],
+        };
+        let view = View { link: LinkView::Applied(&report), top: None };
+        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), view)).unwrap();
+        assert_eq!(v["link"]["mode"], "applied");
+        assert_eq!(v["link"]["applied"], true);
+        assert_eq!(v["link"]["frees_bytes"], 1600);
+        assert_eq!(v["link"]["freed_bytes"], 1300);
+        assert_eq!(v["link"]["linked_files"], 3);
+        assert_eq!(v["link"]["failures"][0]["path"], "dir/d");
+        assert_eq!(v["groups"][1]["link"]["freed_bytes"], 0);
+        assert_eq!(v["already_linked"]["names"], 0);
     }
 }

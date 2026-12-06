@@ -1,6 +1,7 @@
 //! Walks a folder tree and records every regular file with its size.
 
 use std::path::{Path, PathBuf};
+use std::time::SystemTime;
 use walkdir::WalkDir;
 
 /// One file found by the scan.
@@ -8,6 +9,23 @@ use walkdir::WalkDir;
 pub struct FileEntry {
     pub path: PathBuf,
     pub size: u64,
+    /// Last-modified time when scanned, so hard-link mode can tell if the
+    /// file changed in the meantime.
+    pub modified: Option<SystemTime>,
+    /// Other names for this same file (existing hard links), found after
+    /// the size check. They share its data, so they aren't extra copies.
+    pub also: Vec<PathBuf>,
+}
+
+impl FileEntry {
+    pub fn new(path: impl Into<PathBuf>, size: u64) -> Self {
+        FileEntry { path: path.into(), size, modified: None, also: Vec::new() }
+    }
+
+    /// This file's path followed by its other names.
+    pub fn names(&self) -> impl Iterator<Item = &PathBuf> {
+        std::iter::once(&self.path).chain(&self.also)
+    }
 }
 
 /// Everything the scan found, plus how many entries it could not read.
@@ -40,8 +58,10 @@ pub fn scan(root: &Path) -> ScanResult {
         }
         match entry.metadata() {
             Ok(meta) if meta.len() > 0 => result.files.push(FileEntry {
-                path: entry.into_path(),
+                modified: meta.modified().ok(),
                 size: meta.len(),
+                path: entry.into_path(),
+                also: Vec::new(),
             }),
             Ok(_) => {}
             Err(_) => result.errors += 1,

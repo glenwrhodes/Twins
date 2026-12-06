@@ -4,7 +4,8 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use twins::json::render_json;
 use twins::pipeline::find_duplicates;
-use twins::report::{View, plural, render_report};
+use twins::link::{apply_links, plan_links};
+use twins::report::{LinkView, View, plural, render_report};
 
 /// Find duplicate files and report the space they waste.
 #[derive(Parser)]
@@ -30,10 +31,15 @@ struct Cli {
     #[arg(long)]
     json: bool,
 
-    /// Preview hard-link mode: for each group, which file would be kept and
-    /// which copies would become hard links to it. Changes nothing on disk.
+    /// Hard-link mode: for each group, keep one file and make the other
+    /// copies hard links to it. On its own this is a preview and changes
+    /// nothing on disk; add --yes to do it.
     #[arg(long)]
     link: bool,
+
+    /// With --link: actually replace the copies with hard links.
+    #[arg(long, requires = "link")]
+    yes: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -80,7 +86,14 @@ fn main() -> ExitCode {
         eprintln!("twins: skipped {} that could not be read", plural(out.unreadable, "file", "files"));
     }
 
-    let view = View { top: cli.top.map(|n| n as usize), link_preview: cli.link };
+    // With --link --yes, carry out the plan before reporting on it.
+    let applied = (cli.link && cli.yes).then(|| apply_links(&plan_links(&out.duplicates)));
+    let link = match (&applied, cli.link) {
+        (Some(report), _) => LinkView::Applied(report),
+        (None, true) => LinkView::Preview,
+        (None, false) => LinkView::Off,
+    };
+    let view = View { top: cli.top.map(|n| n as usize), link };
     // A closed pipe (e.g. `twins dir | head`) is not an error worth reporting.
     if cli.json {
         let mut stdout = std::io::stdout().lock();
@@ -91,5 +104,8 @@ fn main() -> ExitCode {
         let _ = stdout.write_all(render_report(&out, &cli.dir, view).as_bytes());
         let _ = stdout.flush();
     }
-    ExitCode::SUCCESS
+    match &applied {
+        Some(report) if report.failures().next().is_some() => ExitCode::FAILURE,
+        _ => ExitCode::SUCCESS,
+    }
 }

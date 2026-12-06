@@ -3,6 +3,7 @@
 
 use crate::hash::{EDGE, full_hash, partial_hash};
 use crate::scan::{FileEntry, scan};
+use file_id::{FileId, get_file_id};
 use rayon::prelude::*;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -146,9 +147,59 @@ pub struct Outcome {
     /// What the full hash would have read if there were no partial-hash stage:
     /// every size-matched file bigger than 8 KiB, read in full.
     pub full_read_without_partial: u64,
+    /// Names that turned out to be hard links to a file already seen.
+    pub already_linked: AlreadyLinked,
 }
 
-/// Runs the whole pipeline on `root`: scan, size, partial hash, full hash.
+/// Extra names that already share their data with another file. They take
+/// no extra space, so they are not duplicates and not waste.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AlreadyLinked {
+    /// Names beyond the first for each file (a file with 3 names counts 2).
+    pub names: usize,
+    /// Space those names would take if each were a separate copy.
+    pub bytes: u64,
+}
+
+/// Merges names that are the same file on disk (hard links) into one entry,
+/// then drops groups left with fewer than two distinct files. Identities are
+/// read in parallel. A file whose identity can't be read is treated as
+/// distinct; if it really is unreadable, hashing will drop it later.
+pub fn merge_hard_links(groups: Vec<Group>) -> (Vec<Group>, AlreadyLinked) {
+    let ids: Vec<Vec<Option<FileId>>> = groups
+        .par_iter()
+        .map(|g| g.files.par_iter().map(|f| get_file_id(&f.path).ok()).collect())
+        .collect();
+    let mut linked = AlreadyLinked::default();
+    let mut out = Vec::with_capacity(groups.len());
+    for (group, ids) in groups.into_iter().zip(ids) {
+        let mut files: Vec<FileEntry> = Vec::with_capacity(group.files.len());
+        let mut seen: HashMap<FileId, usize> = HashMap::new();
+        for (f, id) in group.files.into_iter().zip(ids) {
+            match id {
+                // Another name for a file we already have: files are sorted
+                // by path, so the first name seen stays the main one.
+                Some(id) if seen.contains_key(&id) => {
+                    files[seen[&id]].also.push(f.path);
+                    linked.names += 1;
+                    linked.bytes += group.size;
+                }
+                Some(id) => {
+                    seen.insert(id, files.len());
+                    files.push(f);
+                }
+                None => files.push(f),
+            }
+        }
+        if files.len() > 1 {
+            out.push(Group { size: group.size, files });
+        }
+    }
+    (out, linked)
+}
+
+/// Runs the whole pipeline on `root`: scan, size (merging existing hard
+/// links), partial hash, full hash.
 /// Hashing runs on the current rayon pool; use `ThreadPool::install` to choose one.
 pub fn find_duplicates(root: &Path) -> Outcome {
     let t = Instant::now();
@@ -162,8 +213,9 @@ pub fn find_duplicates(root: &Path) -> Outcome {
     };
     let scanned_bytes = scan.total_size();
 
+    // Same size, then names that are already the same file merged into one.
     let t = Instant::now();
-    let by_size = group_by_size(scan.files);
+    let (by_size, already_linked) = merge_hard_links(group_by_size(scan.files));
     let size_stage = stage("Same size", &by_size, 0, t);
     let full_read_without_partial = by_size
         .iter()
@@ -188,6 +240,7 @@ pub fn find_duplicates(root: &Path) -> Outcome {
         stages: vec![scan_stage, size_stage, partial_stage, full_stage],
         duplicates: full.groups,
         full_read_without_partial,
+        already_linked,
     }
 }
 
@@ -229,7 +282,7 @@ mod tests {
     use std::path::PathBuf;
 
     fn entry(name: &str, size: u64) -> FileEntry {
-        FileEntry { path: PathBuf::from(name), size }
+        FileEntry::new(name, size)
     }
 
     #[test]
@@ -415,5 +468,28 @@ mod tests {
         assert_eq!(order, vec![300, 200, 200, 100]);
         assert_eq!(groups[1].size, 200); // same waste, bigger file first
         assert_eq!(groups[2].size, 50);
+    }
+
+    #[test]
+    fn existing_hard_links_are_not_waste() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let data = vec![42u8; 20_000];
+        std::fs::write(p("a"), &data).unwrap();
+        std::fs::hard_link(p("a"), p("a-link")).unwrap(); // same file, second name
+        std::fs::write(p("copy"), &data).unwrap(); // a real second copy
+        std::fs::write(p("solo"), vec![1u8; 500]).unwrap();
+        std::fs::hard_link(p("solo"), p("solo-link")).unwrap(); // linked, no copy
+
+        let o = find_duplicates(dir.path());
+        assert_eq!(o.duplicates.len(), 1);
+        let g = &o.duplicates[0];
+        assert_eq!(g.files.len(), 2, "a and a-link are one file");
+        assert_eq!(g.wasted(), 20_000);
+        assert_eq!(g.files[0].path, p("a"));
+        assert_eq!(g.files[0].also, vec![p("a-link")]);
+        assert_eq!(o.already_linked, AlreadyLinked { names: 2, bytes: 20_000 + 500 });
+        // the linked file was hashed once, not twice
+        assert_eq!(o.stages[3].bytes_read, 2 * 20_000);
     }
 }

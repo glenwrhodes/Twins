@@ -2,8 +2,9 @@
 //! colour report. Everything is rendered with ANSI styles; the caller writes
 //! it through `anstream`, which strips them when colour is off.
 
-use crate::link::{LinkPlan, plan_links, total_frees};
+use crate::link::{Applied, ApplyReport, LinkPlan, plan_links, total_frees};
 use crate::pipeline::{Group, Outcome, StageStats, total_wasted};
+use crate::scan::FileEntry;
 use anstyle::{AnsiColor, Color, Style};
 use std::path::{MAIN_SEPARATOR, Path};
 use unicode_width::UnicodeWidthStr;
@@ -68,6 +69,14 @@ const KEEP: Style = AnsiColor::Green.on_default();
 const PREVIEW: Style = Style::new()
     .fg_color(Some(Color::Ansi(AnsiColor::Black)))
     .bg_color(Some(Color::Ansi(AnsiColor::Yellow)))
+    .bold();
+const DONE: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::Black)))
+    .bg_color(Some(Color::Ansi(AnsiColor::Green)))
+    .bold();
+const FAILED: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::White)))
+    .bg_color(Some(Color::Ansi(AnsiColor::Red)))
     .bold();
 
 fn paint(style: Style, text: impl std::fmt::Display) -> String {
@@ -255,7 +264,7 @@ pub fn duplicates_table(groups: &[Group], total: u64, root: &Path) -> String {
             vec![g.files.len().to_string()],
             vec![paint(style, human_size(g.wasted()))],
             vec![paint(style, share)],
-            g.files.iter().map(|f| styled_path(&f.path, root)).collect(),
+            g.files.iter().flat_map(|f| entry_lines(f, root, Style::new())).collect(),
         ]);
     }
     t.render()
@@ -285,13 +294,23 @@ pub fn funnel_table(stages: &[StageStats]) -> String {
     t.render()
 }
 
+/// What hard-link mode, if any, the report is for.
+#[derive(Debug, Clone, Copy, Default)]
+pub enum LinkView<'a> {
+    #[default]
+    Off,
+    /// Show what `--link` would do. Nothing has been changed.
+    Preview,
+    /// Show what `--link --yes` did.
+    Applied(&'a ApplyReport),
+}
+
 /// What to show, beyond the facts in an `Outcome`.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct View {
+pub struct View<'a> {
     /// Only the first N groups get a row; the rest are summed up.
     pub top: Option<usize>,
-    /// Show the hard-link plan (what `--link` would do) instead of the duplicates.
-    pub link_preview: bool,
+    pub link: LinkView<'a>,
 }
 
 /// "… and 30 more groups, wasting 3.6 MiB"
@@ -300,33 +319,59 @@ fn more_line(count: usize, verb: &str, bytes: u64) -> String {
     paint(DIM, format!("… and {} more {noun}, {verb} {}\n", group_thousands(count as u64), human_size(bytes)))
 }
 
-/// The hard-link plan: per group, the file kept and the copies that would
-/// become links to it. `total` is what all plans free, shown or not.
-pub fn link_table(plans: &[LinkPlan], total: u64, root: &Path) -> String {
+/// A file's lines in a table cell: its path, then any other names it already
+/// has (existing hard links), marked as the same file.
+fn entry_lines(e: &FileEntry, root: &Path, name_style: Style) -> Vec<String> {
+    let mut lines = vec![styled_path_with(&e.path, root, name_style)];
+    for alias in &e.also {
+        lines.push(format!("{}{}{}", paint(DIM, "↳ "), styled_path(alias, root), paint(DIM, " (same file)")));
+    }
+    lines
+}
+
+/// The hard-link plan: per group, the file kept and the copies that become
+/// links to it. `total` is what all plans free, shown or not. With `applied`
+/// (one result per plan shown), the last column is what was actually freed.
+pub fn link_table(plans: &[LinkPlan], total: u64, root: &Path, applied: Option<&[Applied]>) -> String {
+    let (replace_header, frees_header) = match applied {
+        None => ("Replace with a hard link to it", "Frees"),
+        Some(_) => ("Replaced with a hard link to it", "Freed"),
+    };
     let mut t = Table::new(
         &[
             ("#", Align::Right),
             ("Size", Align::Right),
             ("Keep", Align::Left),
-            ("Replace with a hard link to it", Align::Left),
-            ("Frees", Align::Right),
+            (replace_header, Align::Left),
+            (frees_header, Align::Right),
         ],
         true,
     );
     for (i, p) in plans.iter().enumerate() {
+        let last = match applied.map(|a| &a[i]) {
+            Some(a) if !a.failures.is_empty() => {
+                paint(BIG, format!("{} ✗", human_size(a.freed)))
+            }
+            Some(a) => paint(weight_style(weight(a.freed, total)), human_size(a.freed)),
+            None => paint(weight_style(weight(p.frees(), total)), human_size(p.frees())),
+        };
         t.add_row(vec![
             vec![paint(DIM, i + 1)],
             vec![human_size(p.size)],
-            vec![styled_path_with(&p.keep, root, KEEP)],
-            p.replace.iter().map(|r| styled_path(r, root)).collect(),
-            vec![paint(weight_style(weight(p.frees(), total)), human_size(p.frees()))],
+            entry_lines(&p.keep, root, KEEP),
+            p.replaced_names().map(|r| styled_path(r, root)).collect(),
+            vec![last],
         ]);
     }
     t.render()
 }
 
+fn banner(style: Style, label: &str, text: &str) -> String {
+    format!("{} {}\n", paint(style, format!(" {label} ")), paint(BOLD, text))
+}
+
 fn preview_banner(text: &str) -> String {
-    format!("{} {}\n", paint(PREVIEW, " PREVIEW "), paint(BOLD, text))
+    banner(PREVIEW, "PREVIEW", text)
 }
 
 /// The whole report: scan summary, duplicates (or the hard-link plan), totals, funnel.
@@ -342,41 +387,101 @@ pub fn render_report(out: &Outcome, root: &Path, view: View) -> String {
     let shown = view.top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
     let rest = &out.duplicates[shown..];
     let extra: u64 = out.duplicates.iter().map(|g| g.files.len() as u64 - 1).sum();
+    let groups_text = plural(out.duplicates.len() as u64, "group", "groups");
 
-    if out.duplicates.is_empty() {
-        s += &format!("{}\n", paint(GOOD, "No duplicates found."));
-        if view.link_preview {
-            s += &format!("\n{}", preview_banner("Nothing to link. Nothing on disk has been changed."));
+    match view.link {
+        _ if out.duplicates.is_empty() => {
+            s += &format!("{}\n", paint(GOOD, "No duplicates found. Nothing left to free."));
+            match view.link {
+                LinkView::Preview => {
+                    s += &format!("\n{}", preview_banner("Nothing to link. Nothing on disk has been changed."))
+                }
+                LinkView::Applied(_) => {
+                    s += &format!("\n{}", banner(DONE, "DONE", "Nothing to link. Nothing on disk was changed."))
+                }
+                LinkView::Off => {}
+            }
         }
-    } else if view.link_preview {
-        let plans = plan_links(&out.duplicates);
-        let frees = total_frees(&plans);
-        s += &preview_banner("Hard-link mode shows what it would do. Nothing on disk has been changed.");
-        s += "\n";
-        s += &link_table(&plans[..shown], frees, root);
-        if !rest.is_empty() {
-            s += &more_line(rest.len(), "freeing", total_frees(&plans[shown..]));
+        LinkView::Preview => {
+            let plans = plan_links(&out.duplicates);
+            let frees = total_frees(&plans);
+            s += &preview_banner("Hard-link mode shows what it would do. Nothing on disk has been changed.");
+            s += "\n";
+            s += &link_table(&plans[..shown], frees, root, None);
+            if !rest.is_empty() {
+                s += &more_line(rest.len(), "freeing", total_frees(&plans[shown..]));
+            }
+            s += &format!(
+                "\n{} {} by replacing {} with hard links, in {groups_text}\n",
+                paint(BOLD, "Would free:"),
+                paint(GOOD, human_size(frees)),
+                plural(extra, "copy", "copies"),
+            );
+            s += &preview_banner("Nothing on disk has been changed. Add --yes to do it.");
         }
-        s += &format!(
-            "\n{} {} by replacing {} with hard links, in {}\n",
-            paint(BOLD, "Would free:"),
-            paint(GOOD, human_size(frees)),
-            plural(extra, "copy", "copies"),
-            plural(out.duplicates.len() as u64, "group", "groups"),
-        );
-        s += &preview_banner("Nothing on disk has been changed.");
-    } else {
-        let wasted = total_wasted(&out.duplicates);
-        s += &duplicates_table(&out.duplicates[..shown], wasted, root);
-        if !rest.is_empty() {
-            s += &more_line(rest.len(), "wasting", total_wasted(rest));
+        LinkView::Applied(report) => {
+            let plans = plan_links(&out.duplicates);
+            let failures: Vec<_> = report.failures().collect();
+            let linked = report.linked_names() as u64;
+            if failures.is_empty() {
+                s += &banner(DONE, "DONE", &format!("Replaced {} with hard links.", plural(linked, "copy", "copies")));
+            } else {
+                s += &banner(
+                    FAILED,
+                    "PARTLY DONE",
+                    &format!(
+                        "Replaced {} with hard links; {} could not be replaced and {} unchanged.",
+                        plural(linked, "copy", "copies"),
+                        failures.len(),
+                        if failures.len() == 1 { "is" } else { "are" }
+                    ),
+                );
+            }
+            s += "\n";
+            s += &link_table(&plans[..shown], total_frees(&plans), root, Some(&report.per_plan[..shown]));
+            if !rest.is_empty() {
+                let rest_freed = report.per_plan[shown..].iter().map(|a| a.freed).sum();
+                s += &more_line(rest.len(), "freed", rest_freed);
+            }
+            s += &format!(
+                "\n{} {} by replacing {} with hard links, in {groups_text}\n",
+                paint(BOLD, "Freed:"),
+                paint(GOOD, human_size(report.freed())),
+                plural(linked, "copy", "copies"),
+            );
+            if !failures.is_empty() {
+                s += &format!("\n{}\n", paint(BIG, "Not replaced (left exactly as they were):"));
+                for f in failures {
+                    s += &format!("  {} {}\n", styled_path(&f.path, root), paint(MEDIUM, &f.reason));
+                }
+            }
         }
-        s += &format!(
-            "\n{} {} in {} ({})\n",
-            paint(BOLD, "Wasted space:"),
-            paint(BIG, human_size(wasted)),
-            plural(out.duplicates.len() as u64, "duplicate group", "duplicate groups"),
-            plural(extra, "extra copy", "extra copies"),
+        LinkView::Off => {
+            let wasted = total_wasted(&out.duplicates);
+            s += &duplicates_table(&out.duplicates[..shown], wasted, root);
+            if !rest.is_empty() {
+                s += &more_line(rest.len(), "wasting", total_wasted(rest));
+            }
+            s += &format!(
+                "\n{} {} in {} ({})\n",
+                paint(BOLD, "Wasted space:"),
+                paint(BIG, human_size(wasted)),
+                plural(out.duplicates.len() as u64, "duplicate group", "duplicate groups"),
+                plural(extra, "extra copy", "extra copies"),
+            );
+        }
+    }
+
+    let linked = out.already_linked;
+    if linked.names > 0 {
+        let (who, verb) = if linked.names == 1 { ("name", "shares its") } else { ("names", "share their") };
+        s += &paint(
+            DIM,
+            format!(
+                "Already hard-linked: {} {who} {verb} data with another file ({} not counted as waste)\n",
+                group_thousands(linked.names as u64),
+                human_size(linked.bytes),
+            ),
         );
     }
 
@@ -400,8 +505,6 @@ pub fn render_report(out: &Outcome, root: &Path, view: View) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::scan::FileEntry;
-    use std::path::PathBuf;
     use std::time::Duration;
 
     fn plain(s: &str) -> String {
@@ -411,7 +514,7 @@ mod tests {
     fn group(size: u64, paths: &[&str]) -> Group {
         Group {
             size,
-            files: paths.iter().map(|p| FileEntry { path: PathBuf::from(p), size }).collect(),
+            files: paths.iter().map(|p| FileEntry::new(p, size)).collect(),
         }
     }
 
@@ -511,6 +614,7 @@ mod tests {
             }],
             duplicates: vec![group(100, &["a", "b"])],
             full_read_without_partial: 0,
+            already_linked: Default::default(),
         };
         let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("in 1 duplicate group (1 extra copy)"), "{text}");
@@ -529,6 +633,7 @@ mod tests {
             stages: vec![],
             duplicates: vec![],
             full_read_without_partial: 0,
+            already_linked: Default::default(),
         };
         let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("No duplicates found."));
@@ -549,6 +654,7 @@ mod tests {
                 group(100, &["small1", "small2"]),
             ],
             full_read_without_partial: 0,
+            already_linked: Default::default(),
         };
         let text = plain(&render_report(&out, Path::new(""), View { top: Some(1), ..View::default() }));
         assert!(text.contains("big1"));
@@ -576,8 +682,9 @@ mod tests {
                 group(100, &["r/x/s.txt", "r/s.txt", "r/old/x/s.txt"]),
             ],
             full_read_without_partial: 0,
+            already_linked: Default::default(),
         };
-        let view = View { link_preview: true, ..View::default() };
+        let view = View { link: LinkView::Preview, ..View::default() };
         let text = plain(&render_report(&out, Path::new("r"), view));
         assert!(text.starts_with("Scanned"));
         assert_eq!(text.matches("PREVIEW").count(), 2, "banner at the top and at the end:\n{text}");
@@ -592,7 +699,7 @@ mod tests {
         let row = text.lines().find(|l| l.contains("big.bin") && l.contains("backup")).unwrap();
         assert!(row.contains("│ big.bin"), "{row}");
 
-        let top = plain(&render_report(&out, Path::new("r"), View { top: Some(1), link_preview: true }));
+        let top = plain(&render_report(&out, Path::new("r"), View { top: Some(1), link: LinkView::Preview }));
         assert!(top.contains("… and 1 more group, freeing 200 B"), "{top}");
     }
 }
