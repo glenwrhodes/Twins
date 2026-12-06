@@ -176,8 +176,9 @@ pub fn find_duplicates(root: &Path) -> Outcome {
     let partial_stage = stage("Same partial hash", &partial.groups, partial.bytes_read, t);
 
     let t = Instant::now();
-    let full = split_by_full_hash(partial.groups);
+    let mut full = split_by_full_hash(partial.groups);
     let full_stage = stage("Same full hash", &full.groups, full.bytes_read, t);
+    sort_by_wasted(&mut full.groups);
 
     Outcome {
         threads: rayon::current_num_threads(),
@@ -188,6 +189,16 @@ pub fn find_duplicates(root: &Path) -> Outcome {
         duplicates: full.groups,
         full_read_without_partial,
     }
+}
+
+/// Biggest wins first: most wasted space, then bigger files, then by path.
+pub fn sort_by_wasted(groups: &mut [Group]) {
+    groups.sort_by(|a, b| {
+        b.wasted()
+            .cmp(&a.wasted())
+            .then(b.size.cmp(&a.size))
+            .then_with(|| a.files[0].path.cmp(&b.files[0].path))
+    });
 }
 
 fn stage(name: &'static str, groups: &[Group], bytes_read: u64, started: Instant) -> StageStats {
@@ -389,5 +400,20 @@ mod tests {
         assert_eq!(one.duplicates, many.duplicates);
         let counts = |o: &Outcome| o.stages.iter().map(|s| (s.files, s.groups, s.bytes_read)).collect::<Vec<_>>();
         assert_eq!(counts(&one), counts(&many));
+    }
+
+    #[test]
+    fn sorts_by_wasted_space_biggest_first() {
+        let g = |size: u64, n: usize, name: &str| Group {
+            size,
+            files: (0..n).map(|i| entry(&format!("{name}{i}"), size)).collect(),
+        };
+        // wasted: 100, 300 (3 copies of 150), 200, and a 200 tie broken by size
+        let mut groups = vec![g(100, 2, "a"), g(150, 3, "b"), g(200, 2, "c"), g(50, 5, "d")];
+        sort_by_wasted(&mut groups);
+        let order: Vec<u64> = groups.iter().map(|g| g.wasted()).collect();
+        assert_eq!(order, vec![300, 200, 200, 100]);
+        assert_eq!(groups[1].size, 200); // same waste, bigger file first
+        assert_eq!(groups[2].size, 50);
     }
 }

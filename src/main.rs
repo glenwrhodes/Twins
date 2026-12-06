@@ -1,8 +1,9 @@
-use clap::Parser;
-use std::path::{Path, PathBuf};
+use clap::{Parser, ValueEnum};
+use std::io::Write;
+use std::path::PathBuf;
 use std::process::ExitCode;
-use twins::pipeline::{Group, StageStats, find_duplicates, total_wasted};
-use twins::report::{group_thousands, human_duration, human_size};
+use twins::pipeline::find_duplicates;
+use twins::report::{plural, render_report};
 
 /// Find duplicate files and report the space they waste.
 #[derive(Parser)]
@@ -14,40 +15,27 @@ struct Cli {
     /// Hashing threads [default: all logical cores]
     #[arg(short = 'j', long, value_parser = clap::value_parser!(u16).range(1..))]
     threads: Option<u16>,
+
+    /// When to use colour. `auto` colours a terminal but not a pipe or file,
+    /// and respects NO_COLOR; `always` keeps colour codes even in a file.
+    #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
+    color: ColorWhen,
 }
 
-fn print_groups(groups: &[Group], root: &Path) {
-    for g in groups {
-        println!();
-        println!(
-            "{} ({} bytes), {} copies, wasting {}",
-            human_size(g.size),
-            group_thousands(g.size),
-            g.files.len(),
-            human_size(g.wasted())
-        );
-        for f in &g.files {
-            let shown = f.path.strip_prefix(root).unwrap_or(&f.path);
-            println!("    {}", shown.display());
+#[derive(Clone, Copy, ValueEnum)]
+enum ColorWhen {
+    Auto,
+    Always,
+    Never,
+}
+
+impl From<ColorWhen> for anstream::ColorChoice {
+    fn from(c: ColorWhen) -> Self {
+        match c {
+            ColorWhen::Auto => anstream::ColorChoice::Auto,
+            ColorWhen::Always => anstream::ColorChoice::AlwaysAnsi,
+            ColorWhen::Never => anstream::ColorChoice::Never,
         }
-    }
-}
-
-fn print_funnel(stages: &[StageStats]) {
-    println!(
-        "{:<18}{:>8}{:>8}{:>16}{:>12}",
-        "Stage", "Files", "Groups", "Content read", "Time"
-    );
-    for s in stages {
-        let groups = s.groups.map_or("-".to_string(), |g| group_thousands(g as u64));
-        println!(
-            "{:<18}{:>8}{:>8}{:>16}{:>12}",
-            s.name,
-            group_thousands(s.files as u64),
-            groups,
-            human_size(s.bytes_read),
-            human_duration(s.elapsed)
-        );
     }
 }
 
@@ -70,37 +58,17 @@ fn main() -> ExitCode {
         }
     };
     let out = pool.install(|| find_duplicates(&cli.dir));
-    let scanned = out.stages[0].files;
-    println!(
-        "{} files, {} in {}",
-        group_thousands(scanned as u64),
-        human_size(out.scanned_bytes),
-        cli.dir.display()
-    );
+
     if out.scan_errors > 0 {
-        eprintln!("twins: {} entries could not be read", out.scan_errors);
+        eprintln!("twins: skipped {} that could not be read", plural(out.scan_errors, "folder entry", "folder entries"));
     }
     if out.unreadable > 0 {
-        eprintln!("twins: {} files could not be read and were skipped", out.unreadable);
+        eprintln!("twins: skipped {} that could not be read", plural(out.unreadable, "file", "files"));
     }
 
-    print_groups(&out.duplicates, &cli.dir);
-
-    println!();
-    println!("Hashed on {} thread{}", out.threads, if out.threads == 1 { "" } else { "s" });
-    print_funnel(&out.stages);
-    let full_read = out.stages[3].bytes_read;
-    println!();
-    println!(
-        "Without the partial hash, the full hash would have read {}; it read {}.",
-        human_size(out.full_read_without_partial),
-        human_size(full_read)
-    );
-    println!(
-        "Wasted space: {} ({} bytes) in {} duplicate groups",
-        human_size(total_wasted(&out.duplicates)),
-        group_thousands(total_wasted(&out.duplicates)),
-        group_thousands(out.duplicates.len() as u64)
-    );
+    let mut stdout = anstream::AutoStream::new(std::io::stdout().lock(), cli.color.into());
+    // A closed pipe (e.g. `twins dir | head`) is not an error worth reporting.
+    let _ = stdout.write_all(render_report(&out, &cli.dir).as_bytes());
+    let _ = stdout.flush();
     ExitCode::SUCCESS
 }
