@@ -9,10 +9,17 @@ pub const EDGE: u64 = 4 * 1024;
 
 pub type Digest = [u8; 32];
 
+/// A file's fingerprint and how many bytes were read from disk to make it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Hashed {
+    pub digest: Digest,
+    pub bytes_read: u64,
+}
+
 /// Hashes the first and last 4 KiB of a file. A file of 8 KiB or less is
 /// hashed whole, so for small files the partial hash is already the full answer.
 /// `size` is the size the scan saw; if the file is now shorter, this fails.
-pub fn partial_hash(path: &Path, size: u64) -> io::Result<Digest> {
+pub fn partial_hash(path: &Path, size: u64) -> io::Result<Hashed> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     if size <= 2 * EDGE {
@@ -27,12 +34,15 @@ pub fn partial_hash(path: &Path, size: u64) -> io::Result<Digest> {
         file.read_exact(&mut buf)?;
         hasher.update(&buf);
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok(Hashed {
+        digest: *hasher.finalize().as_bytes(),
+        bytes_read: size.min(2 * EDGE),
+    })
 }
 
 /// Hashes the whole file. Fails if the file is no longer `size` bytes long,
 /// so a file that changed since the scan can't be matched by mistake.
-pub fn full_hash(path: &Path, size: u64) -> io::Result<Digest> {
+pub fn full_hash(path: &Path, size: u64) -> io::Result<Hashed> {
     let mut file = File::open(path)?;
     let mut hasher = blake3::Hasher::new();
     let mut buf = vec![0u8; 128 * 1024];
@@ -50,7 +60,10 @@ pub fn full_hash(path: &Path, size: u64) -> io::Result<Digest> {
     if total != size {
         return Err(io::Error::other("file size changed since the scan"));
     }
-    Ok(*hasher.finalize().as_bytes())
+    Ok(Hashed {
+        digest: *hasher.finalize().as_bytes(),
+        bytes_read: total,
+    })
 }
 
 #[cfg(test)]
@@ -65,7 +78,7 @@ mod tests {
     fn hash_of(dir: &Path, name: &str, data: &[u8]) -> Digest {
         let p = dir.join(name);
         fs::write(&p, data).unwrap();
-        partial_hash(&p, data.len() as u64).unwrap()
+        partial_hash(&p, data.len() as u64).unwrap().digest
     }
 
     #[test]
@@ -108,7 +121,7 @@ mod tests {
         let write = |name: &str, data: &[u8]| {
             let p = dir.path().join(name);
             fs::write(&p, data).unwrap();
-            full_hash(&p, data.len() as u64).unwrap()
+            full_hash(&p, data.len() as u64).unwrap().digest
         };
         let ha = write("a", &a);
         assert_eq!(ha, write("copy", &a));
@@ -123,6 +136,18 @@ mod tests {
         assert!(full_hash(&p, 5).is_ok());
         assert!(full_hash(&p, 4).is_err());
         assert!(full_hash(&p, 6).is_err());
+    }
+
+    #[test]
+    fn reports_bytes_read() {
+        let dir = tempfile::tempdir().unwrap();
+        let big = dir.path().join("big");
+        let small = dir.path().join("small");
+        fs::write(&big, pattern(1_000_000, 9)).unwrap();
+        fs::write(&small, pattern(5_000, 9)).unwrap();
+        assert_eq!(partial_hash(&big, 1_000_000).unwrap().bytes_read, 8192);
+        assert_eq!(partial_hash(&small, 5_000).unwrap().bytes_read, 5_000);
+        assert_eq!(full_hash(&big, 1_000_000).unwrap().bytes_read, 1_000_000);
     }
 
     #[test]

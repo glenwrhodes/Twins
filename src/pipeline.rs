@@ -2,10 +2,12 @@
 //! at least two files, because a file alone in its group can't be a duplicate.
 
 use crate::hash::{EDGE, full_hash, partial_hash};
-use crate::scan::FileEntry;
+use crate::scan::{FileEntry, scan};
 use std::collections::HashMap;
 use std::hash::Hash;
 use std::io;
+use std::path::Path;
+use std::time::{Duration, Instant};
 
 /// Files that are still candidates for being copies of each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,27 +40,33 @@ pub fn group_by_size(files: Vec<FileEntry>) -> Vec<Group> {
     groups
 }
 
-/// The groups left after a hashing stage, plus how many files could not be read.
+/// The groups left after a hashing stage, how many bytes it read from disk,
+/// and how many files could not be read.
 #[derive(Debug, Default)]
 pub struct Refined {
     pub groups: Vec<Group>,
+    pub bytes_read: u64,
     pub unreadable: u64,
 }
 
-/// Splits each group by `key` and drops sub-groups of one. Files whose key
-/// can't be computed (e.g. unreadable) are dropped and counted.
+/// Splits each group by `key` and drops sub-groups of one. `key` returns the
+/// key and how many bytes it read to compute it. Files whose key can't be
+/// computed (e.g. unreadable) are dropped and counted.
 /// Group order is kept; sub-groups of the same size are ordered by first path.
 pub fn refine<K, F>(groups: Vec<Group>, key: F) -> Refined
 where
     K: Eq + Hash,
-    F: Fn(&FileEntry) -> io::Result<K>,
+    F: Fn(&FileEntry) -> io::Result<(K, u64)>,
 {
     let mut out = Refined::default();
     for group in groups {
         let mut by_key: HashMap<K, Vec<FileEntry>> = HashMap::new();
         for f in group.files {
             match key(&f) {
-                Ok(k) => by_key.entry(k).or_default().push(f),
+                Ok((k, read)) => {
+                    out.bytes_read += read;
+                    by_key.entry(k).or_default().push(f);
+                }
                 Err(_) => out.unreadable += 1,
             }
         }
@@ -75,7 +83,7 @@ where
 
 /// Stage 2: split by a hash of the first and last 4 KiB of each file.
 pub fn split_by_partial_hash(groups: Vec<Group>) -> Refined {
-    refine(groups, |f| partial_hash(&f.path, f.size))
+    refine(groups, |f| partial_hash(&f.path, f.size).map(|h| (h.digest, h.bytes_read)))
 }
 
 /// Stage 3: split by a hash of the whole file. Groups of files no bigger than
@@ -86,12 +94,88 @@ pub fn split_by_full_hash(groups: Vec<Group>) -> Refined {
         if g.size <= 2 * EDGE {
             out.groups.push(g);
         } else {
-            let r = refine(vec![g], |f| full_hash(&f.path, f.size));
+            let r = refine(vec![g], |f| full_hash(&f.path, f.size).map(|h| (h.digest, h.bytes_read)));
             out.groups.extend(r.groups);
+            out.bytes_read += r.bytes_read;
             out.unreadable += r.unreadable;
         }
     }
     out
+}
+
+/// What one stage of the funnel left and what it cost.
+#[derive(Debug, Clone, PartialEq)]
+pub struct StageStats {
+    pub name: &'static str,
+    pub files: usize,
+    /// `None` for the scan, which doesn't group anything.
+    pub groups: Option<usize>,
+    /// File contents read from disk (the scan reads only metadata).
+    pub bytes_read: u64,
+    pub elapsed: Duration,
+}
+
+/// The full result of a run: the funnel and the duplicates it found.
+#[derive(Debug)]
+pub struct Outcome {
+    pub scanned_bytes: u64,
+    pub scan_errors: u64,
+    pub unreadable: u64,
+    pub stages: Vec<StageStats>,
+    pub duplicates: Vec<Group>,
+    /// What the full hash would have read if there were no partial-hash stage:
+    /// every size-matched file bigger than 8 KiB, read in full.
+    pub full_read_without_partial: u64,
+}
+
+/// Runs the whole pipeline on `root`: scan, size, partial hash, full hash.
+pub fn find_duplicates(root: &Path) -> Outcome {
+    let t = Instant::now();
+    let scan = scan(root);
+    let scan_stage = StageStats {
+        name: "Scan",
+        files: scan.files.len(),
+        groups: None,
+        bytes_read: 0,
+        elapsed: t.elapsed(),
+    };
+    let scanned_bytes = scan.total_size();
+
+    let t = Instant::now();
+    let by_size = group_by_size(scan.files);
+    let size_stage = stage("Same size", &by_size, 0, t);
+    let full_read_without_partial = by_size
+        .iter()
+        .filter(|g| g.size > 2 * EDGE)
+        .map(|g| g.size * g.files.len() as u64)
+        .sum();
+
+    let t = Instant::now();
+    let partial = split_by_partial_hash(by_size);
+    let partial_stage = stage("Same partial hash", &partial.groups, partial.bytes_read, t);
+
+    let t = Instant::now();
+    let full = split_by_full_hash(partial.groups);
+    let full_stage = stage("Same full hash", &full.groups, full.bytes_read, t);
+
+    Outcome {
+        scanned_bytes,
+        scan_errors: scan.errors,
+        unreadable: partial.unreadable + full.unreadable,
+        stages: vec![scan_stage, size_stage, partial_stage, full_stage],
+        duplicates: full.groups,
+        full_read_without_partial,
+    }
+}
+
+fn stage(name: &'static str, groups: &[Group], bytes_read: u64, started: Instant) -> StageStats {
+    StageStats {
+        name,
+        files: file_count(groups),
+        groups: Some(groups.len()),
+        bytes_read,
+        elapsed: started.elapsed(),
+    }
 }
 
 impl Group {
@@ -165,10 +249,11 @@ mod tests {
             if name.starts_with('!') {
                 Err(io::Error::other("unreadable"))
             } else {
-                Ok(name.chars().next().unwrap())
+                Ok((name.chars().next().unwrap(), 10))
             }
         });
         assert_eq!(r.unreadable, 1);
+        assert_eq!(r.bytes_read, 50);
         assert_eq!(r.groups.len(), 2);
         assert_eq!(r.groups[0].files[0].path, PathBuf::from("a1"));
         assert_eq!(r.groups[1].files[0].path, PathBuf::from("c1"));
@@ -224,5 +309,35 @@ mod tests {
         let h = Group { size: 7, files: vec![entry("x", 7), entry("y", 7)] };
         assert_eq!(total_wasted(&[g, h]), 207);
         assert_eq!(total_wasted(&[]), 0);
+    }
+
+    #[test]
+    fn funnel_counts_files_and_bytes_per_stage() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |n: &str, d: &[u8]| std::fs::write(dir.path().join(n), d).unwrap();
+        let big: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut other = big.clone();
+        other[0] ^= 0xFF; // same size, differs at the start
+        w("big1", &big);
+        w("big2", &big);
+        w("big3", &other);
+        w("small1", &[1u8; 100]);
+        w("small2", &[1u8; 100]);
+        w("lonely", &[2u8; 50]);
+
+        let o = find_duplicates(dir.path());
+        let s = &o.stages;
+        assert_eq!(s.iter().map(|s| s.name).collect::<Vec<_>>(),
+                   vec!["Scan", "Same size", "Same partial hash", "Same full hash"]);
+        assert_eq!(s.iter().map(|s| s.files).collect::<Vec<_>>(), vec![6, 5, 4, 4]);
+        assert_eq!(s.iter().map(|s| s.groups).collect::<Vec<_>>(),
+                   vec![None, Some(2), Some(2), Some(2)]);
+        assert_eq!(s[0].bytes_read, 0);
+        assert_eq!(s[1].bytes_read, 0);
+        assert_eq!(s[2].bytes_read, 3 * 8192 + 2 * 100); // edges of big files, small files whole
+        assert_eq!(s[3].bytes_read, 2 * 20_000);         // only the two real twins, small ones skipped
+        assert_eq!(o.full_read_without_partial, 3 * 20_000);
+        assert_eq!(o.scanned_bytes, 3 * 20_000 + 200 + 50);
+        assert_eq!(total_wasted(&o.duplicates), 20_000 + 100);
     }
 }

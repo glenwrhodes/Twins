@@ -10,8 +10,15 @@
     - files that share a size but differ in content (tiles, forms)
     - one pair identical in the first and last 4 KiB that differs in the middle
 
-  Usage:  pwsh scripts/make-demo.ps1   (or powershell -File scripts\make-demo.ps1)
+  -Big adds about 1 GB more, so timings mean something:
+    - eight 64 MiB "footage" clips of exactly the same size but different
+      content (the partial hash rules them out after reading 8 KiB of each)
+    - a 150 MiB archive and a 96 MiB game build, each with a copy in backup\
+  The normal files are identical with or without -Big.
+
+  Usage:  pwsh scripts/make-demo.ps1 [-Big]   (or powershell -File scripts\make-demo.ps1 [-Big])
 #>
+param([switch]$Big)
 $ErrorActionPreference = 'Stop'
 
 $root = Join-Path ([IO.Path]::GetTempPath()) 'twins-demo'
@@ -105,6 +112,17 @@ Copy-DemoFile $iso 'downloads\linux-installer (1).iso'
 foreach ($d in $docs[0..4]) { Copy-DemoFile $d ($d -replace '^docs\\', 'docs\old\') }
 foreach ($s in $songs[0..3]) { Copy-DemoFile $s ($s -replace '^music\\', 'music\favourites\') }
 foreach ($s in $sources[0..9]) { Copy-DemoFile $s ($s -replace '^projects\\game\\', 'projects\game-backup\') }
+
+# --- Optional: about 1 GB more (generated last, so the files above don't change) ---
+if ($Big) {
+    for ($i = 1; $i -le 8; $i++) {
+        Write-DemoFile ("footage\clip_A{0:D3}.mov" -f $i) (New-Bytes (64 * 1024 * 1024)) | Out-Null
+    }
+    $archive = Write-DemoFile 'archives\photos-2019-2022.zip' (New-Bytes (150 * 1024 * 1024))
+    $build = Write-DemoFile 'archives\game-build-1.4.zip' (New-Bytes (96 * 1024 * 1024))
+    Copy-DemoFile $archive ('backup\' + $archive)
+    Copy-DemoFile $build ('backup\' + $build)
+}
 
 # --- Summary ----------------------------------------------------------------
 $files = Get-ChildItem -LiteralPath $root -Recurse -File
