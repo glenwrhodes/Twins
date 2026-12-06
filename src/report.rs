@@ -2,8 +2,9 @@
 //! colour report. Everything is rendered with ANSI styles; the caller writes
 //! it through `anstream`, which strips them when colour is off.
 
+use crate::link::{LinkPlan, plan_links, total_frees};
 use crate::pipeline::{Group, Outcome, StageStats, total_wasted};
-use anstyle::{AnsiColor, Style};
+use anstyle::{AnsiColor, Color, Style};
 use std::path::{MAIN_SEPARATOR, Path};
 use unicode_width::UnicodeWidthStr;
 
@@ -63,6 +64,11 @@ const BOLD: Style = Style::new().bold();
 const BIG: Style = AnsiColor::BrightRed.on_default().bold();
 const MEDIUM: Style = AnsiColor::Yellow.on_default();
 const GOOD: Style = AnsiColor::Green.on_default().bold();
+const KEEP: Style = AnsiColor::Green.on_default();
+const PREVIEW: Style = Style::new()
+    .fg_color(Some(Color::Ansi(AnsiColor::Black)))
+    .bg_color(Some(Color::Ansi(AnsiColor::Yellow)))
+    .bold();
 
 fn paint(style: Style, text: impl std::fmt::Display) -> String {
     format!("{style}{text}{style:#}")
@@ -200,8 +206,14 @@ impl Table {
 /// A path relative to the scanned folder, with the folder part dimmed so the
 /// file name stands out.
 fn styled_path(path: &Path, root: &Path) -> String {
+    styled_path_with(path, root, Style::new())
+}
+
+/// Like `styled_path`, with the file name in `name_style`. (Wrapping the
+/// whole path in a style doesn't work: the dimmed folder part resets it.)
+fn styled_path_with(path: &Path, root: &Path, name_style: Style) -> String {
     let Ok(rel) = path.strip_prefix(root) else {
-        return path.display().to_string();
+        return paint(name_style, path.display());
     };
     let name = rel.file_name().map(|n| n.to_string_lossy()).unwrap_or_default();
     // Rebuild the folder part from its components so separators are uniform
@@ -210,8 +222,9 @@ fn styled_path(path: &Path, root: &Path) -> String {
         .parent()
         .map(|p| p.components().map(|c| c.as_os_str().to_string_lossy().into_owned()).collect())
         .unwrap_or_default();
+    let name = paint(name_style, name);
     if dirs.is_empty() {
-        name.into_owned()
+        name
     } else {
         let sep = MAIN_SEPARATOR.to_string();
         paint(DIM, format!("{}{sep}", dirs.join(&sep))) + &name
@@ -272,9 +285,52 @@ pub fn funnel_table(stages: &[StageStats]) -> String {
     t.render()
 }
 
-/// The whole report: scan summary, duplicates, total waste, funnel.
-/// With `top`, only the first `top` groups get a row; the rest are summed up.
-pub fn render_report(out: &Outcome, root: &Path, top: Option<usize>) -> String {
+/// What to show, beyond the facts in an `Outcome`.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct View {
+    /// Only the first N groups get a row; the rest are summed up.
+    pub top: Option<usize>,
+    /// Show the hard-link plan (what `--link` would do) instead of the duplicates.
+    pub link_preview: bool,
+}
+
+/// "… and 30 more groups, wasting 3.6 MiB"
+fn more_line(count: usize, verb: &str, bytes: u64) -> String {
+    let noun = if count == 1 { "group" } else { "groups" };
+    paint(DIM, format!("… and {} more {noun}, {verb} {}\n", group_thousands(count as u64), human_size(bytes)))
+}
+
+/// The hard-link plan: per group, the file kept and the copies that would
+/// become links to it. `total` is what all plans free, shown or not.
+pub fn link_table(plans: &[LinkPlan], total: u64, root: &Path) -> String {
+    let mut t = Table::new(
+        &[
+            ("#", Align::Right),
+            ("Size", Align::Right),
+            ("Keep", Align::Left),
+            ("Replace with a hard link to it", Align::Left),
+            ("Frees", Align::Right),
+        ],
+        true,
+    );
+    for (i, p) in plans.iter().enumerate() {
+        t.add_row(vec![
+            vec![paint(DIM, i + 1)],
+            vec![human_size(p.size)],
+            vec![styled_path_with(&p.keep, root, KEEP)],
+            p.replace.iter().map(|r| styled_path(r, root)).collect(),
+            vec![paint(weight_style(weight(p.frees(), total)), human_size(p.frees()))],
+        ]);
+    }
+    t.render()
+}
+
+fn preview_banner(text: &str) -> String {
+    format!("{} {}\n", paint(PREVIEW, " PREVIEW "), paint(BOLD, text))
+}
+
+/// The whole report: scan summary, duplicates (or the hard-link plan), totals, funnel.
+pub fn render_report(out: &Outcome, root: &Path, view: View) -> String {
     let scanned = out.stages.first().map_or(0, |s| s.files) as u64;
     let mut s = format!(
         "{} {} ({}) in {}\n\n",
@@ -283,26 +339,37 @@ pub fn render_report(out: &Outcome, root: &Path, top: Option<usize>) -> String {
         human_size(out.scanned_bytes),
         root.display()
     );
+    let shown = view.top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
+    let rest = &out.duplicates[shown..];
+    let extra: u64 = out.duplicates.iter().map(|g| g.files.len() as u64 - 1).sum();
 
-    let wasted = total_wasted(&out.duplicates);
     if out.duplicates.is_empty() {
         s += &format!("{}\n", paint(GOOD, "No duplicates found."));
-    } else {
-        let extra: u64 = out.duplicates.iter().map(|g| g.files.len() as u64 - 1).sum();
-        let shown = top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
-        s += &duplicates_table(&out.duplicates[..shown], wasted, root);
-        let rest = &out.duplicates[shown..];
+        if view.link_preview {
+            s += &format!("\n{}", preview_banner("Nothing to link. Nothing on disk has been changed."));
+        }
+    } else if view.link_preview {
+        let plans = plan_links(&out.duplicates);
+        let frees = total_frees(&plans);
+        s += &preview_banner("Hard-link mode shows what it would do. Nothing on disk has been changed.");
+        s += "\n";
+        s += &link_table(&plans[..shown], frees, root);
         if !rest.is_empty() {
-            s += &paint(
-                DIM,
-                format!(
-                    "… and {} more {}, wasting {}
-",
-                    group_thousands(rest.len() as u64),
-                    if rest.len() == 1 { "group" } else { "groups" },
-                    human_size(total_wasted(rest))
-                ),
-            );
+            s += &more_line(rest.len(), "freeing", total_frees(&plans[shown..]));
+        }
+        s += &format!(
+            "\n{} {} by replacing {} with hard links, in {}\n",
+            paint(BOLD, "Would free:"),
+            paint(GOOD, human_size(frees)),
+            plural(extra, "copy", "copies"),
+            plural(out.duplicates.len() as u64, "group", "groups"),
+        );
+        s += &preview_banner("Nothing on disk has been changed.");
+    } else {
+        let wasted = total_wasted(&out.duplicates);
+        s += &duplicates_table(&out.duplicates[..shown], wasted, root);
+        if !rest.is_empty() {
+            s += &more_line(rest.len(), "wasting", total_wasted(rest));
         }
         s += &format!(
             "\n{} {} in {} ({})\n",
@@ -445,7 +512,7 @@ mod tests {
             duplicates: vec![group(100, &["a", "b"])],
             full_read_without_partial: 0,
         };
-        let text = plain(&render_report(&out, Path::new(""), None));
+        let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("in 1 duplicate group (1 extra copy)"), "{text}");
         assert!(text.contains("Hashed on 1 thread\n"), "{text}");
         assert!(!text.contains("partial hash saved"), "nothing was big enough to read in full");
@@ -463,7 +530,7 @@ mod tests {
             duplicates: vec![],
             full_read_without_partial: 0,
         };
-        let text = plain(&render_report(&out, Path::new(""), None));
+        let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("No duplicates found."));
         assert!(!text.contains("Wasted space"));
     }
@@ -483,16 +550,49 @@ mod tests {
             ],
             full_read_without_partial: 0,
         };
-        let text = plain(&render_report(&out, Path::new(""), Some(1)));
+        let text = plain(&render_report(&out, Path::new(""), View { top: Some(1), ..View::default() }));
         assert!(text.contains("big1"));
         assert!(!text.contains("mid1") && !text.contains("small1"));
         assert!(text.contains("60.0%"), "share is of all waste, not just the rows shown");
         assert!(text.contains("… and 2 more groups, wasting 400 B"), "{text}");
         assert!(text.contains("Wasted space: 1000 B in 3 duplicate groups"));
 
-        let one_more = plain(&render_report(&out, Path::new(""), Some(2)));
+        let one_more = plain(&render_report(&out, Path::new(""), View { top: Some(2), ..View::default() }));
         assert!(one_more.contains("… and 1 more group, wasting 100 B"));
-        let all = plain(&render_report(&out, Path::new(""), Some(10)));
+        let all = plain(&render_report(&out, Path::new(""), View { top: Some(10), ..View::default() }));
         assert!(!all.contains("more group"));
+    }
+
+    #[test]
+    fn link_preview_says_nothing_changed_and_shows_the_plan() {
+        let out = Outcome {
+            threads: 1,
+            scanned_bytes: 0,
+            scan_errors: 0,
+            unreadable: 0,
+            stages: vec![],
+            duplicates: vec![
+                group(600, &["r/backup/big.bin", "r/big.bin"]),
+                group(100, &["r/x/s.txt", "r/s.txt", "r/old/x/s.txt"]),
+            ],
+            full_read_without_partial: 0,
+        };
+        let view = View { link_preview: true, ..View::default() };
+        let text = plain(&render_report(&out, Path::new("r"), view));
+        assert!(text.starts_with("Scanned"));
+        assert_eq!(text.matches("PREVIEW").count(), 2, "banner at the top and at the end:\n{text}");
+        assert!(text.contains("Nothing on disk has been changed."));
+        assert!(text.contains("Keep") && text.contains("Replace with a hard link to it"));
+        assert!(text.contains("Would free: 800 B by replacing 3 copies with hard links, in 2 groups"), "{text}");
+        assert!(!text.contains("Wasted space"));
+        // the kept file's name is green, not cancelled by the dimmed folder part
+        let coloured = render_report(&out, Path::new("r"), view);
+        assert!(coloured.contains(&paint(KEEP, "big.bin")), "{coloured}");
+        // the kept file is on the same line as its group's first replaced copy
+        let row = text.lines().find(|l| l.contains("big.bin") && l.contains("backup")).unwrap();
+        assert!(row.contains("│ big.bin"), "{row}");
+
+        let top = plain(&render_report(&out, Path::new("r"), View { top: Some(1), link_preview: true }));
+        assert!(top.contains("… and 1 more group, freeing 200 B"), "{top}");
     }
 }

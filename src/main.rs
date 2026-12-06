@@ -4,7 +4,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use twins::json::render_json;
 use twins::pipeline::find_duplicates;
-use twins::report::{plural, render_report};
+use twins::report::{View, plural, render_report};
 
 /// Find duplicate files and report the space they waste.
 #[derive(Parser)]
@@ -29,6 +29,11 @@ struct Cli {
     /// Write the report as JSON to stdout, and nothing else
     #[arg(long)]
     json: bool,
+
+    /// Preview hard-link mode: for each group, which file would be kept and
+    /// which copies would become hard links to it. Changes nothing on disk.
+    #[arg(long)]
+    link: bool,
 }
 
 #[derive(Clone, Copy, ValueEnum)]
@@ -75,15 +80,15 @@ fn main() -> ExitCode {
         eprintln!("twins: skipped {} that could not be read", plural(out.unreadable, "file", "files"));
     }
 
-    let top = cli.top.map(|n| n as usize);
+    let view = View { top: cli.top.map(|n| n as usize), link_preview: cli.link };
     // A closed pipe (e.g. `twins dir | head`) is not an error worth reporting.
     if cli.json {
         let mut stdout = std::io::stdout().lock();
-        let _ = stdout.write_all(render_json(&out, &cli.dir, top).as_bytes());
+        let _ = stdout.write_all(render_json(&out, &cli.dir, view).as_bytes());
         let _ = stdout.flush();
     } else {
         let mut stdout = anstream::AutoStream::new(std::io::stdout().lock(), cli.color.into());
-        let _ = stdout.write_all(render_report(&out, &cli.dir, top).as_bytes());
+        let _ = stdout.write_all(render_report(&out, &cli.dir, view).as_bytes());
         let _ = stdout.flush();
     }
     ExitCode::SUCCESS

@@ -1,7 +1,9 @@
 //! The `--json` report: the same facts as the table, for other tools.
 //! Sizes are in bytes, times in milliseconds, paths as found by the scan.
 
+use crate::link::{LinkPlan, plan_links, total_frees};
 use crate::pipeline::{Group, Outcome, total_wasted};
+use crate::report::View;
 use serde::Serialize;
 use std::path::Path;
 
@@ -19,6 +21,25 @@ struct Report {
     stages: Vec<Stage>,
     full_read_without_partial_bytes: u64,
     skipped: Skipped,
+    /// Only with `--link`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<LinkSummary>,
+}
+
+#[derive(Serialize)]
+struct LinkSummary {
+    /// "preview": nothing on disk was changed.
+    mode: &'static str,
+    applied: bool,
+    frees_bytes: u64,
+    replaced_files: usize,
+}
+
+#[derive(Serialize)]
+struct JsonLink {
+    keep: String,
+    replace: Vec<String>,
+    frees_bytes: u64,
 }
 
 #[derive(Serialize)]
@@ -41,6 +62,9 @@ struct JsonGroup {
     copies: usize,
     wasted_bytes: u64,
     files: Vec<String>,
+    /// Only with `--link`: which file is kept and which become links to it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    link: Option<JsonLink>,
 }
 
 #[derive(Serialize)]
@@ -65,18 +89,28 @@ struct Skipped {
     unreadable_files: u64,
 }
 
-fn json_group(g: &Group) -> JsonGroup {
+fn path_text(p: &Path) -> String {
+    p.to_string_lossy().into_owned()
+}
+
+fn json_group(g: &Group, plan: Option<&LinkPlan>) -> JsonGroup {
     JsonGroup {
         size_bytes: g.size,
         copies: g.files.len(),
         wasted_bytes: g.wasted(),
-        files: g.files.iter().map(|f| f.path.to_string_lossy().into_owned()).collect(),
+        files: g.files.iter().map(|f| path_text(&f.path)).collect(),
+        link: plan.map(|p| JsonLink {
+            keep: path_text(&p.keep),
+            replace: p.replace.iter().map(|r| path_text(r)).collect(),
+            frees_bytes: p.frees(),
+        }),
     }
 }
 
 /// Renders the outcome as pretty-printed JSON (no colour, no other text).
-pub fn render_json(out: &Outcome, root: &Path, top: Option<usize>) -> String {
-    let shown = top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
+pub fn render_json(out: &Outcome, root: &Path, view: View) -> String {
+    let plans = view.link_preview.then(|| plan_links(&out.duplicates));
+    let shown = view.top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
     let rest = &out.duplicates[shown..];
     let report = Report {
         twins_version: env!("CARGO_PKG_VERSION"),
@@ -92,7 +126,11 @@ pub fn render_json(out: &Outcome, root: &Path, top: Option<usize>) -> String {
             extra_copies: out.duplicates.iter().map(|g| g.files.len() - 1).sum(),
             wasted_bytes: total_wasted(&out.duplicates),
         },
-        groups: out.duplicates[..shown].iter().map(json_group).collect(),
+        groups: out.duplicates[..shown]
+            .iter()
+            .enumerate()
+            .map(|(i, g)| json_group(g, plans.as_ref().map(|p| &p[i])))
+            .collect(),
         omitted: Omitted {
             groups: rest.len(),
             wasted_bytes: total_wasted(rest),
@@ -113,6 +151,12 @@ pub fn render_json(out: &Outcome, root: &Path, top: Option<usize>) -> String {
             folder_entries: out.scan_errors,
             unreadable_files: out.unreadable,
         },
+        link: plans.as_ref().map(|p| LinkSummary {
+            mode: "preview",
+            applied: false,
+            frees_bytes: total_frees(p),
+            replaced_files: p.iter().map(|lp| lp.replace.len()).sum(),
+        }),
     };
     let json = serde_json::to_string_pretty(&report).expect("the report is always serialisable");
     ascii_only(&json) + "\n"
@@ -174,7 +218,7 @@ mod tests {
 
     #[test]
     fn reads_back_with_everything() {
-        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), None)).unwrap();
+        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), View::default())).unwrap();
         assert_eq!(v["root"], "dir");
         assert_eq!(v["threads"], 4);
         assert_eq!(v["scanned"]["files"], 9);
@@ -196,7 +240,7 @@ mod tests {
 
     #[test]
     fn top_keeps_totals_and_counts_the_rest() {
-        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), Some(1))).unwrap();
+        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), View { top: Some(1), ..View::default() })).unwrap();
         assert_eq!(v["groups"].as_array().unwrap().len(), 1);
         assert_eq!(v["totals"]["duplicate_groups"], 3);
         assert_eq!(v["totals"]["wasted_bytes"], 1600);
@@ -206,7 +250,7 @@ mod tests {
 
     #[test]
     fn output_is_pure_ascii_and_reads_back_the_same() {
-        let text = render_json(&outcome(), Path::new("dir"), None);
+        let text = render_json(&outcome(), Path::new("dir"), View::default());
         assert!(text.is_ascii());
         assert!(text.contains(r"caf\u00e9"));
         let v: Value = serde_json::from_str(&text).unwrap();
@@ -218,6 +262,24 @@ mod tests {
 
     #[test]
     fn no_colour_codes() {
-        assert!(!render_json(&outcome(), Path::new("dir"), None).contains('\x1b'));
+        assert!(!render_json(&outcome(), Path::new("dir"), View::default()).contains('\x1b'));
+    }
+
+    #[test]
+    fn link_fields_only_with_link() {
+        let plain: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), View::default())).unwrap();
+        assert!(plain.get("link").is_none());
+        assert!(plain["groups"][0].get("link").is_none());
+
+        let view = View { link_preview: true, top: Some(2) };
+        let v: Value = serde_json::from_str(&render_json(&outcome(), Path::new("dir"), view)).unwrap();
+        assert_eq!(v["link"]["mode"], "preview");
+        assert_eq!(v["link"]["applied"], false);
+        assert_eq!(v["link"]["frees_bytes"], 1600); // all groups, not just the 2 shown
+        assert_eq!(v["link"]["replaced_files"], 4);
+        assert_eq!(v["groups"][0]["link"]["keep"], "dir/a");
+        assert_eq!(v["groups"][0]["link"]["replace"][1], "dir/café");
+        assert_eq!(v["groups"][0]["link"]["frees_bytes"], 1200);
+        assert_eq!(v["groups"].as_array().unwrap().len(), 2);
     }
 }
