@@ -1,0 +1,90 @@
+//! Walks a folder tree and records every regular file with its size.
+
+use std::path::{Path, PathBuf};
+use walkdir::WalkDir;
+
+/// One file found by the scan.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FileEntry {
+    pub path: PathBuf,
+    pub size: u64,
+}
+
+/// Everything the scan found, plus how many entries it could not read.
+#[derive(Debug, Default)]
+pub struct ScanResult {
+    pub files: Vec<FileEntry>,
+    pub errors: u64,
+}
+
+impl ScanResult {
+    pub fn total_size(&self) -> u64 {
+        self.files.iter().map(|f| f.size).sum()
+    }
+}
+
+/// Walks `root` recursively. Symlinks are not followed and not counted.
+/// Empty files are skipped: they hold no data, so they can't waste space.
+pub fn scan(root: &Path) -> ScanResult {
+    let mut result = ScanResult::default();
+    for entry in WalkDir::new(root).follow_links(false) {
+        let entry = match entry {
+            Ok(e) => e,
+            Err(_) => {
+                result.errors += 1;
+                continue;
+            }
+        };
+        if !entry.file_type().is_file() {
+            continue;
+        }
+        match entry.metadata() {
+            Ok(meta) if meta.len() > 0 => result.files.push(FileEntry {
+                path: entry.into_path(),
+                size: meta.len(),
+            }),
+            Ok(_) => {}
+            Err(_) => result.errors += 1,
+        }
+    }
+    result
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn counts_nested_files_and_sizes() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::create_dir_all(dir.path().join("a/b")).unwrap();
+        fs::write(dir.path().join("one.txt"), b"hello").unwrap();
+        fs::write(dir.path().join("a/two.bin"), vec![7u8; 1000]).unwrap();
+        fs::write(dir.path().join("a/b/three.bin"), vec![1u8; 24]).unwrap();
+
+        let r = scan(dir.path());
+        assert_eq!(r.files.len(), 3);
+        assert_eq!(r.total_size(), 5 + 1000 + 24);
+        assert_eq!(r.errors, 0);
+    }
+
+    #[test]
+    fn skips_empty_files() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty"), b"").unwrap();
+        fs::write(dir.path().join("full"), b"x").unwrap();
+
+        let r = scan(dir.path());
+        assert_eq!(r.files.len(), 1);
+        assert_eq!(r.files[0].size, 1);
+    }
+
+    #[test]
+    fn empty_folder_finds_nothing() {
+        let dir = tempfile::tempdir().unwrap();
+        let r = scan(dir.path());
+        assert!(r.files.is_empty());
+        assert_eq!(r.total_size(), 0);
+    }
+}
