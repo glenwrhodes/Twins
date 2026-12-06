@@ -1,0 +1,89 @@
+# Build and test on Windows and Linux; on Windows, pack the zip, run the exe
+# from an unzipped copy in an empty folder, and on every push to main publish
+# the zip as a GitHub release (the README links to the latest one).
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, ubuntu-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Test
+        run: cargo test --locked
+      - name: Build release
+        run: cargo build --release --locked
+      - name: Run it once
+        shell: bash
+        run: |
+          ./target/release/twins --version
+          ./target/release/twins src --color never
+
+  windows-zip:
+    name: Windows zip
+    needs: test
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build and pack
+        shell: pwsh
+        run: ./scripts/package-windows.ps1
+      - name: Unzip into an empty folder and run it there
+        shell: pwsh
+        run: ./scripts/smoke-test.ps1 -Zip dist/twins-windows-x64.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: twins-windows-x64
+          path: dist/twins-windows-x64.zip
+          if-no-files-found: error
+
+  release:
+    name: Publish release
+    needs: windows-zip
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          name: twins-windows-x64
+          path: dist
+      - name: Create the release
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_NUMBER: ${{ github.run_number }}
+        run: |
+          version=$(sed -n 's/^version = "\(.*\)"$/\1/p' Cargo.toml | head -n 1)
+          tag="v${version}-build.${RUN_NUMBER}"
+          short_sha="${GITHUB_SHA::7}"
+          gh release create "$tag" dist/twins-windows-x64.zip \
+            --target "$GITHUB_SHA" \
+            --title "Twins ${version} (build ${RUN_NUMBER})" \
+            --notes "Windows build of commit ${short_sha}. Unzip and run \`twins.exe\` from a terminal; no install needed." \
+            --latest

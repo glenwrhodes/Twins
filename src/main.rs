@@ -3,13 +3,13 @@ use std::io::Write;
 use std::path::PathBuf;
 use std::process::ExitCode;
 use twins::json::render_json;
-use twins::pipeline::find_duplicates;
+use twins::pipeline::{Options, find_duplicates_with};
 use twins::link::{apply_links, plan_links};
-use twins::report::{LinkView, View, plural, render_report};
+use twins::report::{LinkView, View, parse_size, plural, render_report};
 
 /// Find duplicate files and report the space they waste.
 #[derive(Parser)]
-#[command(name = "twins", version)]
+#[command(name = "twins", version, after_help = "Copyright © 2026 Tiny Moosh Games Inc.")]
 struct Cli {
     /// Folder to scan
     dir: PathBuf,
@@ -22,6 +22,10 @@ struct Cli {
     /// and respects NO_COLOR; `always` keeps colour codes even in a file.
     #[arg(long, value_enum, default_value_t = ColorWhen::Auto)]
     color: ColorWhen,
+
+    /// Ignore files smaller than this, e.g. 4096, 64K, 1.5M, 2G (binary units)
+    #[arg(long, value_name = "SIZE", value_parser = parse_size)]
+    min_size: Option<u64>,
 
     /// Show only the N groups that waste the most space
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..))]
@@ -77,7 +81,8 @@ fn main() -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-    let out = pool.install(|| find_duplicates(&cli.dir));
+    let options = Options { min_size: cli.min_size.unwrap_or(0) };
+    let out = pool.install(|| find_duplicates_with(&cli.dir, options));
 
     if out.scan_errors > 0 {
         eprintln!("twins: skipped {} that could not be read", plural(out.scan_errors, "folder entry", "folder entries"));

@@ -2,7 +2,7 @@
 //! at least two files, because a file alone in its group can't be a duplicate.
 
 use crate::hash::{EDGE, full_hash, partial_hash};
-use crate::scan::{FileEntry, scan};
+use crate::scan::{FileEntry, scan_with_min_size};
 use file_id::{FileId, get_file_id};
 use rayon::prelude::*;
 use std::collections::HashMap;
@@ -149,6 +149,17 @@ pub struct Outcome {
     pub full_read_without_partial: u64,
     /// Names that turned out to be hard links to a file already seen.
     pub already_linked: AlreadyLinked,
+    /// Files under this many bytes were left out (`--min-size`; 0 = none).
+    pub min_size: u64,
+    /// How many non-empty files were left out for being under `min_size`.
+    pub ignored_small: u64,
+}
+
+/// Settings for a run.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct Options {
+    /// Leave out files smaller than this many bytes.
+    pub min_size: u64,
 }
 
 /// Extra names that already share their data with another file. They take
@@ -202,8 +213,13 @@ pub fn merge_hard_links(groups: Vec<Group>) -> (Vec<Group>, AlreadyLinked) {
 /// links), partial hash, full hash.
 /// Hashing runs on the current rayon pool; use `ThreadPool::install` to choose one.
 pub fn find_duplicates(root: &Path) -> Outcome {
+    find_duplicates_with(root, Options::default())
+}
+
+/// `find_duplicates` with options, such as a minimum file size.
+pub fn find_duplicates_with(root: &Path, options: Options) -> Outcome {
     let t = Instant::now();
-    let scan = scan(root);
+    let scan = scan_with_min_size(root, options.min_size);
     let scan_stage = StageStats {
         name: "Scan",
         files: scan.files.len(),
@@ -241,6 +257,8 @@ pub fn find_duplicates(root: &Path) -> Outcome {
         duplicates: full.groups,
         full_read_without_partial,
         already_linked,
+        min_size: options.min_size,
+        ignored_small: scan.ignored_small,
     }
 }
 
@@ -491,5 +509,23 @@ mod tests {
         assert_eq!(o.already_linked, AlreadyLinked { names: 2, bytes: 20_000 + 500 });
         // the linked file was hashed once, not twice
         assert_eq!(o.stages[3].bytes_read, 2 * 20_000);
+    }
+
+    #[test]
+    fn min_size_ignores_small_duplicates() {
+        let dir = tempfile::tempdir().unwrap();
+        let w = |n: &str, d: &[u8]| std::fs::write(dir.path().join(n), d).unwrap();
+        w("small1", &[1u8; 100]);
+        w("small2", &[1u8; 100]);
+        w("big1", &[2u8; 10_000]);
+        w("big2", &[2u8; 10_000]);
+
+        assert_eq!(find_duplicates(dir.path()).duplicates.len(), 2);
+        let o = find_duplicates_with(dir.path(), Options { min_size: 1024 });
+        assert_eq!(o.duplicates.len(), 1);
+        assert_eq!(o.duplicates[0].size, 10_000);
+        assert_eq!(o.ignored_small, 2);
+        assert_eq!(o.min_size, 1024);
+        assert_eq!(o.stages[0].files, 2, "the scan stage counts only files it kept");
     }
 }

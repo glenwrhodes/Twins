@@ -3,7 +3,7 @@ name = "twins"
 version = "0.1.0"
 edition = "2024"
 description = "Duplicate file finder that hashes smartly and reports wasted space"
-license = "MIT"
+repository = "https://github.com/glenwrhodes/Twins"
 
 [dependencies]
 anstream = "1.0.1"

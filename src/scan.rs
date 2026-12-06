@@ -33,6 +33,8 @@ impl FileEntry {
 pub struct ScanResult {
     pub files: Vec<FileEntry>,
     pub errors: u64,
+    /// Non-empty files left out because they were under the minimum size.
+    pub ignored_small: u64,
 }
 
 impl ScanResult {
@@ -44,6 +46,12 @@ impl ScanResult {
 /// Walks `root` recursively. Symlinks are not followed and not counted.
 /// Empty files are skipped: they hold no data, so they can't waste space.
 pub fn scan(root: &Path) -> ScanResult {
+    scan_with_min_size(root, 0)
+}
+
+/// Like `scan`, but files smaller than `min_size` bytes are left out too
+/// (and counted in `ignored_small`).
+pub fn scan_with_min_size(root: &Path, min_size: u64) -> ScanResult {
     let mut result = ScanResult::default();
     for entry in WalkDir::new(root).follow_links(false) {
         let entry = match entry {
@@ -57,6 +65,7 @@ pub fn scan(root: &Path) -> ScanResult {
             continue;
         }
         match entry.metadata() {
+            Ok(meta) if meta.len() > 0 && meta.len() < min_size => result.ignored_small += 1,
             Ok(meta) if meta.len() > 0 => result.files.push(FileEntry {
                 modified: meta.modified().ok(),
                 size: meta.len(),
@@ -106,5 +115,21 @@ mod tests {
         let r = scan(dir.path());
         assert!(r.files.is_empty());
         assert_eq!(r.total_size(), 0);
+    }
+
+    #[test]
+    fn min_size_leaves_small_files_out_and_counts_them() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("empty"), b"").unwrap();
+        fs::write(dir.path().join("small"), [1u8; 99]).unwrap();
+        fs::write(dir.path().join("exact"), [1u8; 100]).unwrap();
+        fs::write(dir.path().join("big"), [1u8; 5000]).unwrap();
+
+        let r = scan_with_min_size(dir.path(), 100);
+        let mut sizes: Vec<u64> = r.files.iter().map(|f| f.size).collect();
+        sizes.sort();
+        assert_eq!(sizes, vec![100, 5000], "100 bytes is not under a 100-byte minimum");
+        assert_eq!(r.ignored_small, 1, "the empty file is skipped, not counted as small");
+        assert_eq!(scan(dir.path()).files.len(), 3);
     }
 }

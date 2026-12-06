@@ -26,6 +26,31 @@ pub fn human_size(bytes: u64) -> String {
     format!("{value:.1} {}", UNITS[unit])
 }
 
+/// Reads a size like `4096`, `64K`, `1.5M` or `2GiB`. Units are binary, like
+/// the sizes Twins prints: K, KB and KiB all mean 1024 bytes; M = 1024 K; and
+/// so on up to T. Case doesn't matter.
+pub fn parse_size(text: &str) -> Result<u64, String> {
+    let t = text.trim();
+    let split = t.find(|c: char| !(c.is_ascii_digit() || c == '.')).unwrap_or(t.len());
+    let (number, unit) = t.split_at(split);
+    let value: f64 = number
+        .parse()
+        .map_err(|_| format!("'{text}' is not a size; try 4096, 64K, 1.5M or 2G"))?;
+    let scale: u64 = match unit.trim().to_ascii_lowercase().as_str() {
+        "" | "b" => 1,
+        "k" | "kb" | "kib" => 1 << 10,
+        "m" | "mb" | "mib" => 1 << 20,
+        "g" | "gb" | "gib" => 1 << 30,
+        "t" | "tb" | "tib" => 1 << 40,
+        other => return Err(format!("unknown size unit '{other}'; use K, M, G or T")),
+    };
+    let bytes = value * scale as f64;
+    if !bytes.is_finite() || bytes > u64::MAX as f64 {
+        return Err(format!("'{text}' is too big"));
+    }
+    Ok(bytes.round() as u64)
+}
+
 /// Formats a count with thousands separators: `1234567` -> `1,234,567`.
 pub fn group_thousands(n: u64) -> String {
     let digits = n.to_string();
@@ -378,12 +403,23 @@ fn preview_banner(text: &str) -> String {
 pub fn render_report(out: &Outcome, root: &Path, view: View) -> String {
     let scanned = out.stages.first().map_or(0, |s| s.files) as u64;
     let mut s = format!(
-        "{} {} ({}) in {}\n\n",
+        "{} {} ({}) in {}\n",
         paint(BOLD, "Scanned"),
         plural(scanned, "file", "files"),
         human_size(out.scanned_bytes),
         root.display()
     );
+    if out.min_size > 1 {
+        s += &paint(
+            DIM,
+            format!(
+                "Ignored {} smaller than {} (--min-size)\n",
+                plural(out.ignored_small, "file", "files"),
+                human_size(out.min_size)
+            ),
+        );
+    }
+    s += "\n";
     let shown = view.top.map_or(out.duplicates.len(), |n| n.min(out.duplicates.len()));
     let rest = &out.duplicates[shown..];
     let extra: u64 = out.duplicates.iter().map(|g| g.files.len() as u64 - 1).sum();
@@ -544,6 +580,42 @@ mod tests {
     }
 
     #[test]
+    fn sizes_are_parsed() {
+        assert_eq!(parse_size("4096"), Ok(4096));
+        assert_eq!(parse_size("64K"), Ok(64 * 1024));
+        assert_eq!(parse_size("64kb"), Ok(64 * 1024));
+        assert_eq!(parse_size("1.5M"), Ok(1536 * 1024));
+        assert_eq!(parse_size("2 GiB"), Ok(2 << 30));
+        assert_eq!(parse_size("1t"), Ok(1 << 40));
+        assert_eq!(parse_size("0"), Ok(0));
+        assert!(parse_size("").is_err());
+        assert!(parse_size("big").is_err());
+        assert!(parse_size("10X").unwrap_err().contains("unknown size unit"));
+        assert!(parse_size("-5").is_err());
+    }
+
+    #[test]
+    fn report_mentions_min_size() {
+        let mut out = Outcome {
+            threads: 1,
+            scanned_bytes: 0,
+            scan_errors: 0,
+            unreadable: 0,
+            stages: vec![],
+            duplicates: vec![],
+            full_read_without_partial: 0,
+            already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
+        };
+        assert!(!plain(&render_report(&out, Path::new(""), View::default())).contains("Ignored"));
+        out.min_size = 64 * 1024;
+        out.ignored_small = 1;
+        let text = plain(&render_report(&out, Path::new(""), View::default()));
+        assert!(text.contains("Ignored 1 file smaller than 64.0 KiB (--min-size)"), "{text}");
+    }
+
+    #[test]
     fn plurals() {
         assert_eq!(plural(0, "group", "groups"), "0 groups");
         assert_eq!(plural(1, "group", "groups"), "1 group");
@@ -615,6 +687,8 @@ mod tests {
             duplicates: vec![group(100, &["a", "b"])],
             full_read_without_partial: 0,
             already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
         };
         let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("in 1 duplicate group (1 extra copy)"), "{text}");
@@ -634,6 +708,8 @@ mod tests {
             duplicates: vec![],
             full_read_without_partial: 0,
             already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
         };
         let text = plain(&render_report(&out, Path::new(""), View::default()));
         assert!(text.contains("No duplicates found."));
@@ -655,6 +731,8 @@ mod tests {
             ],
             full_read_without_partial: 0,
             already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
         };
         let text = plain(&render_report(&out, Path::new(""), View { top: Some(1), ..View::default() }));
         assert!(text.contains("big1"));
@@ -683,6 +761,8 @@ mod tests {
             ],
             full_read_without_partial: 0,
             already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
         };
         let view = View { link: LinkView::Preview, ..View::default() };
         let text = plain(&render_report(&out, Path::new("r"), view));

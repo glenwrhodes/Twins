@@ -21,6 +21,9 @@ struct Report {
     stages: Vec<Stage>,
     full_read_without_partial_bytes: u64,
     skipped: Skipped,
+    /// `--min-size` in bytes (0 = none), and how many files it left out.
+    min_size_bytes: u64,
+    ignored_small_files: u64,
     /// Names that are already hard links to another file (not waste).
     already_linked: AlreadyLinked,
     /// Only with `--link`.
@@ -189,6 +192,8 @@ pub fn render_json(out: &Outcome, root: &Path, view: View) -> String {
             folder_entries: out.scan_errors,
             unreadable_files: out.unreadable,
         },
+        min_size_bytes: out.min_size,
+        ignored_small_files: out.ignored_small,
         already_linked: AlreadyLinked {
             names: out.already_linked.names,
             bytes: out.already_linked.bytes,
@@ -260,6 +265,8 @@ mod tests {
             ],
             full_read_without_partial: 9_000,
             already_linked: Default::default(),
+            min_size: 0,
+            ignored_small: 0,
         }
     }
 
