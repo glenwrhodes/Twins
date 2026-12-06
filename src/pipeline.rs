@@ -1,7 +1,7 @@
 //! The narrowing pipeline. Each stage keeps only groups that still have
 //! at least two files, because a file alone in its group can't be a duplicate.
 
-use crate::hash::partial_hash;
+use crate::hash::{EDGE, full_hash, partial_hash};
 use crate::scan::FileEntry;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -76,6 +76,34 @@ where
 /// Stage 2: split by a hash of the first and last 4 KiB of each file.
 pub fn split_by_partial_hash(groups: Vec<Group>) -> Refined {
     refine(groups, |f| partial_hash(&f.path, f.size))
+}
+
+/// Stage 3: split by a hash of the whole file. Groups of files no bigger than
+/// 8 KiB pass straight through: the partial hash already read them whole.
+pub fn split_by_full_hash(groups: Vec<Group>) -> Refined {
+    let mut out = Refined::default();
+    for g in groups {
+        if g.size <= 2 * EDGE {
+            out.groups.push(g);
+        } else {
+            let r = refine(vec![g], |f| full_hash(&f.path, f.size));
+            out.groups.extend(r.groups);
+            out.unreadable += r.unreadable;
+        }
+    }
+    out
+}
+
+impl Group {
+    /// Space taken by the extra copies: every file beyond the first.
+    pub fn wasted(&self) -> u64 {
+        self.size * (self.files.len() as u64 - 1)
+    }
+}
+
+/// Total space wasted across all duplicate groups.
+pub fn total_wasted(groups: &[Group]) -> u64 {
+    groups.iter().map(Group::wasted).sum()
 }
 
 #[cfg(test)]
@@ -167,5 +195,34 @@ mod tests {
         let names: Vec<_> = r.groups[0].files.iter().map(|f| f.path.file_name().unwrap().to_owned()).collect();
         // "start" drops out; "middle" still looks like a twin until the full hash.
         assert_eq!(names, vec!["copy", "middle", "orig"]);
+
+        let full = split_by_full_hash(r.groups);
+        assert_eq!(full.groups.len(), 1);
+        let names: Vec<_> = full.groups[0].files.iter().map(|f| f.path.file_name().unwrap().to_owned()).collect();
+        assert_eq!(names, vec!["copy", "orig"]);
+        assert_eq!(full.groups[0].wasted(), 20_000);
+    }
+
+    #[test]
+    fn full_hash_skips_small_groups() {
+        // These paths don't exist: if the stage tried to read them, they'd be dropped.
+        let small = Group { size: 2 * EDGE, files: vec![entry("nope1", 2 * EDGE), entry("nope2", 2 * EDGE)] };
+        let r = split_by_full_hash(vec![small.clone()]);
+        assert_eq!(r.groups, vec![small]);
+        assert_eq!(r.unreadable, 0);
+
+        let big = Group { size: 2 * EDGE + 1, files: vec![entry("nope3", 2 * EDGE + 1), entry("nope4", 2 * EDGE + 1)] };
+        let r = split_by_full_hash(vec![big]);
+        assert!(r.groups.is_empty());
+        assert_eq!(r.unreadable, 2);
+    }
+
+    #[test]
+    fn wasted_counts_every_extra_copy() {
+        let g = Group { size: 100, files: vec![entry("a", 100), entry("b", 100), entry("c", 100)] };
+        assert_eq!(g.wasted(), 200);
+        let h = Group { size: 7, files: vec![entry("x", 7), entry("y", 7)] };
+        assert_eq!(total_wasted(&[g, h]), 207);
+        assert_eq!(total_wasted(&[]), 0);
     }
 }

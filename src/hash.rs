@@ -30,6 +30,29 @@ pub fn partial_hash(path: &Path, size: u64) -> io::Result<Digest> {
     Ok(*hasher.finalize().as_bytes())
 }
 
+/// Hashes the whole file. Fails if the file is no longer `size` bytes long,
+/// so a file that changed since the scan can't be matched by mistake.
+pub fn full_hash(path: &Path, size: u64) -> io::Result<Digest> {
+    let mut file = File::open(path)?;
+    let mut hasher = blake3::Hasher::new();
+    let mut buf = vec![0u8; 128 * 1024];
+    let mut total = 0u64;
+    loop {
+        let n = match file.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        hasher.update(&buf[..n]);
+        total += n as u64;
+    }
+    if total != size {
+        return Err(io::Error::other("file size changed since the scan"));
+    }
+    Ok(*hasher.finalize().as_bytes())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -74,6 +97,32 @@ mod tests {
         let mut b = a.clone();
         b[4_500] ^= 1; // middle of an 8 KiB file
         assert_ne!(hash_of(dir.path(), "a", &a), hash_of(dir.path(), "b", &b));
+    }
+
+    #[test]
+    fn full_hash_sees_the_middle() {
+        let dir = tempfile::tempdir().unwrap();
+        let a = pattern(300_000, 5); // bigger than the read buffer
+        let mut b = a.clone();
+        b[150_000] ^= 1;
+        let write = |name: &str, data: &[u8]| {
+            let p = dir.path().join(name);
+            fs::write(&p, data).unwrap();
+            full_hash(&p, data.len() as u64).unwrap()
+        };
+        let ha = write("a", &a);
+        assert_eq!(ha, write("copy", &a));
+        assert_ne!(ha, write("b", &b));
+    }
+
+    #[test]
+    fn full_hash_rejects_changed_size() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = dir.path().join("f");
+        fs::write(&p, b"12345").unwrap();
+        assert!(full_hash(&p, 5).is_ok());
+        assert!(full_hash(&p, 4).is_err());
+        assert!(full_hash(&p, 6).is_err());
     }
 
     #[test]
