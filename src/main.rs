@@ -1,7 +1,7 @@
 use clap::Parser;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
-use twins::pipeline::{file_count, group_by_size};
+use twins::pipeline::{Group, file_count, group_by_size, split_by_partial_hash};
 use twins::report::{group_thousands, human_size};
 use twins::scan::scan;
 
@@ -11,6 +11,31 @@ use twins::scan::scan;
 struct Cli {
     /// Folder to scan
     dir: PathBuf,
+}
+
+fn print_groups(groups: &[Group], root: &Path) {
+    for g in groups {
+        println!();
+        println!(
+            "{} ({} bytes), {} files",
+            human_size(g.size),
+            group_thousands(g.size),
+            g.files.len()
+        );
+        for f in &g.files {
+            let shown = f.path.strip_prefix(root).unwrap_or(&f.path);
+            println!("    {}", shown.display());
+        }
+    }
+}
+
+fn funnel_line(label: &str, groups: &[Group], scanned: usize) {
+    println!(
+        "{label:<20}{:>5} of {} files still in the running ({} groups)",
+        group_thousands(file_count(groups) as u64),
+        group_thousands(scanned as u64),
+        group_thousands(groups.len() as u64)
+    );
 }
 
 fn main() -> ExitCode {
@@ -32,27 +57,16 @@ fn main() -> ExitCode {
         eprintln!("twins: {} entries could not be read", result.errors);
     }
 
-    let groups = group_by_size(result.files);
-    for g in &groups {
-        println!();
-        println!(
-            "{} ({} bytes), {} files",
-            human_size(g.size),
-            group_thousands(g.size),
-            g.files.len()
-        );
-        for f in &g.files {
-            let shown = f.path.strip_prefix(&cli.dir).unwrap_or(&f.path);
-            println!("    {}", shown.display());
-        }
+    let by_size = group_by_size(result.files);
+    let partial = split_by_partial_hash(by_size.clone());
+    if partial.unreadable > 0 {
+        eprintln!("twins: {} files could not be read and were skipped", partial.unreadable);
     }
 
+    print_groups(&partial.groups, &cli.dir);
+
     println!();
-    println!(
-        "After size check: {} of {} files still in the running ({} size groups)",
-        group_thousands(file_count(&groups) as u64),
-        group_thousands(scanned as u64),
-        group_thousands(groups.len() as u64)
-    );
+    funnel_line("After size check:", &by_size, scanned);
+    funnel_line("After partial hash:", &partial.groups, scanned);
     ExitCode::SUCCESS
 }

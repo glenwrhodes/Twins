@@ -6,6 +6,7 @@ description = "Duplicate file finder that hashes smartly and reports wasted spac
 license = "MIT"
 
 [dependencies]
+blake3 = "1.8.9"
 clap = { version = "4", features = ["derive"] }
 walkdir = "2"
 

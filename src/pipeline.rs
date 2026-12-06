@@ -1,8 +1,11 @@
 //! The narrowing pipeline. Each stage keeps only groups that still have
 //! at least two files, because a file alone in its group can't be a duplicate.
 
+use crate::hash::partial_hash;
 use crate::scan::FileEntry;
 use std::collections::HashMap;
+use std::hash::Hash;
+use std::io;
 
 /// Files that are still candidates for being copies of each other.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,46 @@ pub fn group_by_size(files: Vec<FileEntry>) -> Vec<Group> {
         .collect();
     groups.sort_by(|a, b| b.size.cmp(&a.size));
     groups
+}
+
+/// The groups left after a hashing stage, plus how many files could not be read.
+#[derive(Debug, Default)]
+pub struct Refined {
+    pub groups: Vec<Group>,
+    pub unreadable: u64,
+}
+
+/// Splits each group by `key` and drops sub-groups of one. Files whose key
+/// can't be computed (e.g. unreadable) are dropped and counted.
+/// Group order is kept; sub-groups of the same size are ordered by first path.
+pub fn refine<K, F>(groups: Vec<Group>, key: F) -> Refined
+where
+    K: Eq + Hash,
+    F: Fn(&FileEntry) -> io::Result<K>,
+{
+    let mut out = Refined::default();
+    for group in groups {
+        let mut by_key: HashMap<K, Vec<FileEntry>> = HashMap::new();
+        for f in group.files {
+            match key(&f) {
+                Ok(k) => by_key.entry(k).or_default().push(f),
+                Err(_) => out.unreadable += 1,
+            }
+        }
+        let mut subs: Vec<Group> = by_key
+            .into_values()
+            .filter(|files| files.len() > 1)
+            .map(|files| Group { size: group.size, files })
+            .collect();
+        subs.sort_by(|a, b| a.files[0].path.cmp(&b.files[0].path));
+        out.groups.extend(subs);
+    }
+    out
+}
+
+/// Stage 2: split by a hash of the first and last 4 KiB of each file.
+pub fn split_by_partial_hash(groups: Vec<Group>) -> Refined {
+    refine(groups, |f| partial_hash(&f.path, f.size))
 }
 
 #[cfg(test)]
@@ -76,5 +119,53 @@ mod tests {
     fn all_unique_or_empty_gives_no_groups() {
         assert!(group_by_size(vec![entry("a", 1), entry("b", 2)]).is_empty());
         assert!(group_by_size(vec![]).is_empty());
+    }
+
+    #[test]
+    fn refine_splits_drops_singles_and_counts_errors() {
+        // Key = first letter of the name; "!" names fail to "read".
+        let groups = group_by_size(vec![
+            entry("a1", 9),
+            entry("a2", 9),
+            entry("b1", 9),
+            entry("!x", 9),
+            entry("c1", 9),
+            entry("c2", 9),
+        ]);
+        let r = refine(groups, |f| {
+            let name = f.path.to_string_lossy().into_owned();
+            if name.starts_with('!') {
+                Err(io::Error::other("unreadable"))
+            } else {
+                Ok(name.chars().next().unwrap())
+            }
+        });
+        assert_eq!(r.unreadable, 1);
+        assert_eq!(r.groups.len(), 2);
+        assert_eq!(r.groups[0].files[0].path, PathBuf::from("a1"));
+        assert_eq!(r.groups[1].files[0].path, PathBuf::from("c1"));
+        assert!(r.groups.iter().all(|g| g.size == 9));
+    }
+
+    #[test]
+    fn partial_hash_stage_on_real_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let p = |n: &str| dir.path().join(n);
+        let base: Vec<u8> = (0..20_000u32).map(|i| (i % 251) as u8).collect();
+        let mut middle = base.clone();
+        middle[10_000] ^= 0xFF;
+        let mut start = base.clone();
+        start[0] ^= 0xFF;
+        std::fs::write(p("orig"), &base).unwrap();
+        std::fs::write(p("copy"), &base).unwrap();
+        std::fs::write(p("middle"), &middle).unwrap();
+        std::fs::write(p("start"), &start).unwrap();
+
+        let files = crate::scan::scan(dir.path()).files;
+        let r = split_by_partial_hash(group_by_size(files));
+        assert_eq!(r.groups.len(), 1);
+        let names: Vec<_> = r.groups[0].files.iter().map(|f| f.path.file_name().unwrap().to_owned()).collect();
+        // "start" drops out; "middle" still looks like a twin until the full hash.
+        assert_eq!(names, vec!["copy", "middle", "orig"]);
     }
 }
